@@ -1,0 +1,797 @@
+package cell
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/cell-mcp/cell-mcp/internal/dataplane"
+	"github.com/cell-mcp/cell-mcp/internal/discovery"
+	"github.com/cell-mcp/cell-mcp/internal/membrane"
+	"github.com/cell-mcp/cell-mcp/internal/mesh"
+	"github.com/cell-mcp/cell-mcp/internal/protocol"
+	"github.com/cell-mcp/cell-mcp/internal/registry"
+)
+
+// MeshStatus summarizes the Cell's P2P mesh membership and peering state.
+type MeshStatus struct {
+	Enabled     bool            `json:"enabled"`
+	Cluster     string          `json:"cluster"`
+	Role        config.MeshRole `json:"role"`
+	MDNSEnabled bool            `json:"mdns_enabled"`
+	MaxHops     int             `json:"max_hops"`
+	PeerCount   int             `json:"peer_count"`
+}
+
+// StatusSnapshot describes the live health and capabilities of a Cell node.
+type StatusSnapshot struct {
+	CellID               string             `json:"cell_id"`
+	CellName             string             `json:"cell_name"`
+	Version              string             `json:"version"`
+	UptimeSeconds        int64              `json:"uptime_seconds"`
+	RoutingMode          config.RoutingMode `json:"routing_mode"`
+	EffectiveRoutingMode config.RoutingMode `json:"effective_routing_mode"`
+	TotalTools           int                `json:"total_tools"`
+	ExposedTools         int                `json:"exposed_tools"`
+	TotalResources       int                `json:"total_resources"`
+	TotalPrompts         int                `json:"total_prompts"`
+	DataPlane            dataplane.Stats    `json:"dataplane"`
+	Mesh                 MeshStatus         `json:"mesh"`
+	Organelles           []OrganelleStatus  `json:"organelles"`
+}
+
+// Option customizes Cell construction (useful for tests and Phase 2-4 extensions).
+type Option func(*Cell)
+
+// WithLogger sets a structured logger for the Cell and all its organelles.
+func WithLogger(logger *slog.Logger) Option {
+	return func(c *Cell) {
+		if logger != nil {
+			c.logger = logger
+		}
+	}
+}
+
+// WithTransportFactory overrides how downstream MCP transports are instantiated.
+func WithTransportFactory(factory TransportFactory) Option {
+	return func(c *Cell) {
+		if factory != nil {
+			c.transportFactory = factory
+		}
+	}
+}
+
+// WithDiscoveryProviders registers additional Phase 2/4 auto-discovery providers.
+func WithDiscoveryProviders(providers ...discovery.Provider) Option {
+	return func(c *Cell) {
+		c.providers = append(c.providers, providers...)
+	}
+}
+
+// WithConfigPath provides the backing configuration file path so WatchConfig
+// can activate FileWatchProvider for live config hot-reloading.
+func WithConfigPath(path string) Option {
+	return func(c *Cell) {
+		c.configPath = path
+	}
+}
+
+// WithMDNSBus injects an in-memory mDNS packet bus for deterministic P2P mesh testing.
+func WithMDNSBus(bus *mesh.MemoryBus) Option {
+	return func(c *Cell) {
+		c.mdnsBus = bus
+	}
+}
+
+// Cell is the core autonomous MCP hub node. It exposes one unified MCP server upstream
+// while dynamically supervising, merging, and isolating many downstream MCP organelles.
+type Cell struct {
+	cfg              *config.CellConfig
+	configPath       string
+	logger           *slog.Logger
+	server           *mcp.Server
+	reg              *registry.Registry
+	dataPlane        *dataplane.Store
+	embedder         registry.Embedder
+	transportFactory TransportFactory
+	mdnsBus          *mesh.MemoryBus
+	pushProvider     *discovery.PushProvider
+	providers        []discovery.Provider
+	startedAt        time.Time
+
+	mu         sync.RWMutex
+	organelles map[string]*Organelle
+	announcer  *mesh.Announcer
+
+	// Tool exposure reconciliation state (Phase 3 adaptive/semantic routing).
+	exposureMu           sync.Mutex
+	exposedTools         map[string]*mcp.Tool
+	boundTools           []string
+	alwaysMetaRegistered bool
+	metaToolsActive      bool
+	effectiveRoutingMode config.RoutingMode
+
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+// New constructs a new Cell node from a validated CellConfig.
+func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	c := &Cell{
+		cfg:              cfg,
+		logger:           slog.Default(),
+		transportFactory: membrane.BuildDownstreamTransport,
+		organelles:       make(map[string]*Organelle),
+		exposedTools:     make(map[string]*mcp.Tool),
+		startedAt:        time.Now(),
+	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	c.reg = registry.New(registry.NewSemanticRouter(cfg.Routing.Mode, c.embedder))
+	c.dataPlane = dataplane.NewStore(dataplane.StoreConfig{
+		Enabled:        cfg.DataPlane.IsEnabled(),
+		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
+		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
+		DefaultTTL:     cfg.DataPlane.TTL,
+	})
+	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
+
+	// Advertise tools/resources/prompts with listChanged=true from startup so upstream
+	// clients immediately subscribe to hot-reloaded capability changes.
+	c.server = mcp.NewServer(
+		&mcp.Implementation{
+			Name:    cfg.Cell.Name,
+			Version: cfg.Cell.Version,
+		},
+		&mcp.ServerOptions{
+			Logger: c.logger,
+			Instructions: fmt.Sprintf(
+				"Cell-MCP Hub (%s). Downstream tools are namespaced as {server}__tool_name.",
+				cfg.Cell.ID,
+			),
+			Capabilities: &mcp.ServerCapabilities{
+				Tools:     &mcp.ToolCapabilities{ListChanged: true},
+				Resources: &mcp.ResourceCapabilities{ListChanged: true},
+				Prompts:   &mcp.PromptCapabilities{ListChanged: true},
+			},
+		},
+	)
+
+	if cfg.Cell.ShouldExposeCellTools() {
+		c.registerBuiltinTools()
+	}
+	if cfg.DataPlane.IsEnabled() {
+		c.registerDataPlaneTools()
+	}
+	// Initialize upstream tool surface (registers meta-tools immediately in meta/semantic modes).
+	c.reconcileExposedTools()
+
+	// Build default sensory organ providers based on configuration.
+	var builtinProviders []discovery.Provider
+	if cfg.Discovery.WatchConfig && c.configPath != "" {
+		builtinProviders = append(builtinProviders, discovery.NewFileWatchProvider(c.configPath, c.logger))
+	} else {
+		builtinProviders = append(builtinProviders, discovery.NewStaticProvider(cfg.Servers))
+	}
+	if len(cfg.Discovery.PluginDirs) > 0 {
+		builtinProviders = append(builtinProviders, discovery.NewPluginDirProvider(cfg.Discovery.PluginDirs, c.logger))
+	}
+	if len(cfg.Discovery.ImportMCPJSON) > 0 {
+		builtinProviders = append(builtinProviders, discovery.NewMCPJSONProvider(cfg.Discovery.ImportMCPJSON, c.logger))
+	}
+	if cfg.Discovery.Docker.Enabled {
+		builtinProviders = append(builtinProviders, discovery.NewDockerProvider(cfg.Discovery.Docker, nil, c.logger))
+	}
+	if cfg.Discovery.PortScan.Enabled && (len(cfg.Discovery.PortScan.Ports) > 0 || cfg.Discovery.PortScan.AutoLAN) {
+		builtinProviders = append(builtinProviders, discovery.NewPortScanProvider(
+			cfg.Discovery.PortScan,
+			cfg.Cell.ID,
+			cfg.Upstream.Address,
+			c.logger,
+		))
+	}
+	// Always attach the active PushProvider so servers on the network can self-register via POST /api/v1/register.
+	c.pushProvider = discovery.NewPushProvider(c.logger)
+	builtinProviders = append(builtinProviders, c.pushProvider)
+	if cfg.Mesh.Enabled && len(cfg.Mesh.Peers) > 0 {
+		peerServers := make([]config.ServerConfig, 0, len(cfg.Mesh.Peers))
+		for _, peer := range cfg.Mesh.Peers {
+			peerServers = append(peerServers, peer.ToServerConfig(cfg.Mesh.AuthToken))
+		}
+		builtinProviders = append(builtinProviders, discovery.NewStaticProvider(peerServers))
+	}
+	if cfg.Mesh.Enabled && cfg.Mesh.MDNS.Enabled {
+		var mdnsTransport mesh.PacketTransport
+		if c.mdnsBus != nil {
+			mdnsTransport = c.mdnsBus.Attach()
+		}
+		builtinProviders = append(builtinProviders, discovery.NewMDNSProvider(
+			cfg.Cell.ID,
+			cfg.Mesh,
+			mdnsTransport,
+			c.logger,
+		))
+	}
+	c.providers = append(builtinProviders, c.providers...)
+
+	return c, nil
+}
+
+// Server returns the underlying upstream *mcp.Server (handy for custom transports or tests).
+func (c *Cell) Server() *mcp.Server { return c.server }
+
+// Registry returns the Cell's metabolic capability registry.
+func (c *Cell) Registry() *registry.Registry { return c.reg }
+
+// Start begins all discovery providers and downstream organelle supervisors.
+// It is non-blocking; call Serve(ctx) to serve the upstream transport, and Shutdown() to stop.
+func (c *Cell) Start(ctx context.Context) error {
+	c.mu.Lock()
+	if c.runCancel != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("cell %s already started", c.cfg.Cell.ID)
+	}
+	c.runCtx, c.runCancel = context.WithCancel(ctx)
+	runCtx := c.runCtx
+	providers := slices.Clone(c.providers)
+	c.mu.Unlock()
+
+	for _, p := range providers {
+		evCh, err := p.Start(runCtx)
+		if err != nil {
+			c.Shutdown()
+			return fmt.Errorf("starting discovery provider %q: %w", p.Name(), err)
+		}
+		c.wg.Add(1)
+		go func(providerName string, ch <-chan discovery.Event) {
+			defer c.wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case ev, ok := <-ch:
+					if !ok {
+						return
+					}
+					c.handleDiscoveryEvent(ev)
+				}
+			}
+		}(p.Name(), evCh)
+	}
+
+	c.logger.Info("cell core started",
+		"providers", len(providers),
+		"configured_servers", len(c.cfg.Servers),
+	)
+	return nil
+}
+
+// WaitInitialSync waits up to timeout for all currently enabled configured organelles to
+// reach StateHealthy (or until ctx is cancelled). Failures do not abort startup because
+// homeostasis continues healing unhealthy organelles in the background.
+func (c *Cell) WaitInitialSync(ctx context.Context, timeout time.Duration) {
+	expected := 0
+	for _, s := range c.cfg.Servers {
+		if s.IsEnabled() {
+			expected++
+		}
+	}
+	if expected == 0 {
+		return
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		healthy := 0
+		c.mu.RLock()
+		for _, org := range c.organelles {
+			if org.Status().State == StateHealthy {
+				healthy++
+			}
+		}
+		c.mu.RUnlock()
+		if healthy >= expected {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			c.logger.Info("proceeding with upstream startup while remaining organelles heal in background",
+				"healthy", healthy,
+				"expected", expected,
+			)
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// AnnouncePeer starts the mDNS beacon announcer advertising this Cell at boundAddr
+// (e.g. "127.0.0.1:8080"). Safe to call when running behind a custom HTTP listener/httptest.
+func (c *Cell) AnnouncePeer(ctx context.Context, boundAddr string) error {
+	if !c.cfg.Mesh.Enabled || !c.cfg.Mesh.MDNS.Enabled {
+		return nil
+	}
+	if c.cfg.Upstream.Transport == config.TransportStdio {
+		return nil
+	}
+
+	host, port, err := mesh.ResolveHostPort(boundAddr, c.cfg.Mesh.MDNS.AdvertiseHost)
+	if err != nil {
+		return fmt.Errorf("resolving mDNS announce address %q: %w", boundAddr, err)
+	}
+
+	var tr mesh.PacketTransport
+	if c.mdnsBus != nil {
+		tr = c.mdnsBus.Attach()
+	} else {
+		tr, err = mesh.OpenUDPMulticast(c.cfg.Mesh.MDNS.MulticastAddr)
+		if err != nil {
+			c.logger.Warn("mDNS announcer unavailable on UDP multicast", "err", err)
+			return nil
+		}
+	}
+
+	ann := mesh.PeerAnnouncement{
+		CellID:    c.cfg.Cell.ID,
+		CellName:  c.cfg.Cell.Name,
+		Cluster:   c.cfg.Mesh.Cluster,
+		Role:      string(c.cfg.Mesh.Role),
+		Transport: string(c.cfg.Upstream.Transport),
+		Host:      host,
+		Port:      port,
+		Endpoint:  c.cfg.Upstream.Endpoint,
+		Version:   c.cfg.Cell.Version,
+		AuthProof: mesh.ComputeAuthProof(c.cfg.Mesh.AuthToken, c.cfg.Cell.ID, c.cfg.Mesh.Cluster, port),
+	}
+
+	announcer := mesh.NewAnnouncer(ann, c.cfg.Mesh.MDNS.AnnounceInterval, tr, c.logger)
+	if err := announcer.Start(ctx); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	old := c.announcer
+	c.announcer = announcer
+	c.mu.Unlock()
+	if old != nil {
+		old.Stop()
+	}
+	return nil
+}
+
+// RegisterServer dynamically registers (or refreshes heartbeat TTL for) an MCP server via the PushProvider.
+func (c *Cell) RegisterServer(srv config.ServerConfig, ttl time.Duration) error {
+	if c.pushProvider == nil {
+		return fmt.Errorf("push registration provider not initialized")
+	}
+	return c.pushProvider.Register(srv, ttl)
+}
+
+// UnregisterServer detaches a server previously registered via API (or any attached server by name).
+func (c *Cell) UnregisterServer(name string) error {
+	if c.pushProvider != nil {
+		if err := c.pushProvider.Unregister(name); err == nil {
+			return nil
+		}
+	}
+	return c.DetachServer(name)
+}
+
+// SearchToolsSnapshot returns a JSON-serializable tool search result for the gateway UI/REST API.
+func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int) any {
+	ranked := c.reg.RankTools(ctx, query, "", limit)
+	type item struct {
+		Name        string  `json:"name"`
+		Server      string  `json:"server"`
+		Description string  `json:"description"`
+		Score       float64 `json:"score"`
+		InputSchema any     `json:"input_schema,omitempty"`
+	}
+	out := make([]item, 0, len(ranked))
+	for _, r := range ranked {
+		out = append(out, item{
+			Name:        r.Entry.QualifiedName,
+			Server:      r.Entry.ServerName,
+			Description: r.Entry.Tool.Description,
+			Score:       r.Score,
+			InputSchema: r.Entry.Tool.InputSchema,
+		})
+	}
+	return map[string]any{"tools": out}
+}
+
+// InvokeTool executes any merged downstream tool by its qualified name through the Cell's homeostasis layer.
+func (c *Cell) InvokeTool(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	return c.routeToolCall(ctx, qualifiedName, &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{
+			Name:      qualifiedName,
+			Arguments: args,
+		},
+	})
+}
+
+// UpstreamOptions builds the full membrane.UpstreamOptions wired to this Cell's control plane.
+func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
+	return membrane.UpstreamOptions{
+		Config:          c.cfg.Upstream,
+		CellID:          c.cfg.Cell.ID,
+		MaxHops:         c.cfg.Mesh.MaxHops,
+		Server:          c.server,
+		StatusFunc:      func() any { return c.Status() },
+		RegisterFunc:    c.RegisterServer,
+		UnregisterFunc:  c.UnregisterServer,
+		SearchToolsFunc: c.SearchToolsSnapshot,
+		CallToolFunc:    c.InvokeTool,
+		OnListen: func(boundAddr string) {
+			if err := c.AnnouncePeer(ctx, boundAddr); err != nil {
+				c.logger.Warn("failed to start mDNS announcer", "addr", boundAddr, "err", err)
+			}
+		},
+		Logger: c.logger,
+	}
+}
+
+// Serve runs the upstream Cell Membrane transport until ctx is cancelled.
+func (c *Cell) Serve(ctx context.Context) error {
+	return membrane.ServeUpstream(ctx, c.UpstreamOptions(ctx))
+}
+
+// Shutdown gracefully stops mDNS announcements, discovery providers, and downstream organelles.
+func (c *Cell) Shutdown() {
+	c.mu.Lock()
+	cancel := c.runCancel
+	c.runCancel = nil
+	ann := c.announcer
+	c.announcer = nil
+	orgs := make([]*Organelle, 0, len(c.organelles))
+	for _, org := range c.organelles {
+		orgs = append(orgs, org)
+	}
+	c.organelles = make(map[string]*Organelle)
+	c.mu.Unlock()
+
+	if ann != nil {
+		ann.Stop()
+	}
+	if cancel != nil {
+		cancel()
+	}
+
+	var stopWG sync.WaitGroup
+	for _, org := range orgs {
+		stopWG.Add(1)
+		go func(o *Organelle) {
+			defer stopWG.Done()
+			o.Stop()
+		}(org)
+	}
+	stopWG.Wait()
+	c.wg.Wait()
+	c.logger.Info("cell shutdown complete")
+}
+
+// AttachServer dynamically attaches and starts a new downstream MCP organelle at runtime.
+func (c *Cell) AttachServer(srvCfg config.ServerConfig) error {
+	return c.attachServerWithSource(srvCfg, "manual")
+}
+
+func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string) error {
+	if err := config.ValidateServerConfig(srvCfg); err != nil {
+		return err
+	}
+	if !srvCfg.IsEnabled() {
+		return nil
+	}
+
+	c.mu.Lock()
+	runCtx := c.runCtx
+	if runCtx == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("cell is not started")
+	}
+	if existing, ok := c.organelles[srvCfg.Name]; ok {
+		// Skip restarting a healthy/active organelle if its effective config did not change.
+		if existing.cfg.Equal(srvCfg) {
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
+		existing.Stop()
+		c.mu.Lock()
+	}
+
+	org := newOrganelle(
+		srvCfg,
+		source,
+		c.cfg.Health,
+		c.cfg.Cell.ID,
+		c.cfg.Cell.Name,
+		c.cfg.Cell.Version,
+		c.logger,
+		c.transportFactory,
+		organelleCallbacks{
+			onSync:       c.onOrganelleSync,
+			onDisconnect: c.onOrganelleDisconnect,
+		},
+	)
+	c.organelles[srvCfg.Name] = org
+	c.mu.Unlock()
+
+	org.Start(runCtx)
+	c.logger.Info("attached downstream organelle", "server", srvCfg.Name, "source", source, "transport", srvCfg.Transport)
+	return nil
+}
+
+// DetachServer dynamically stops a downstream organelle and removes all its merged capabilities,
+// broadcasting notifications/*/list_changed to upstream clients.
+func (c *Cell) DetachServer(name string) error {
+	return c.detachServerWithSource(name, "")
+}
+
+func (c *Cell) detachServerWithSource(name, expectedSource string) error {
+	c.mu.Lock()
+	org, ok := c.organelles[name]
+	if ok && expectedSource != "" && org.source != expectedSource {
+		// Owned by another discovery provider; ignore cross-provider removal.
+		c.mu.Unlock()
+		return nil
+	}
+	if ok {
+		delete(c.organelles, name)
+	}
+	c.mu.Unlock()
+
+	if !ok {
+		return nil
+	}
+	org.Stop()
+	c.onOrganelleDisconnect(name)
+	c.logger.Info("detached downstream organelle", "server", name, "source", org.source)
+	return nil
+}
+
+// Status returns a full snapshot of the Cell and all its organelles.
+func (c *Cell) Status() StatusSnapshot {
+	c.mu.RLock()
+	orgs := make([]OrganelleStatus, 0, len(c.organelles))
+	for _, org := range c.organelles {
+		orgs = append(orgs, org.Status())
+	}
+	c.mu.RUnlock()
+
+	slices.SortFunc(orgs, func(a, b OrganelleStatus) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	peerCount := 0
+	for _, org := range orgs {
+		if org.IsPeer {
+			peerCount++
+		}
+	}
+
+	tools, resources, prompts := c.reg.Counts()
+	return StatusSnapshot{
+		CellID:               c.cfg.Cell.ID,
+		CellName:             c.cfg.Cell.Name,
+		Version:              c.cfg.Cell.Version,
+		UptimeSeconds:        int64(time.Since(c.startedAt).Seconds()),
+		RoutingMode:          c.cfg.Routing.Mode,
+		EffectiveRoutingMode: c.effectiveRoutingModeSnapshot(),
+		TotalTools:           tools,
+		ExposedTools:         c.exposedToolsCountSnapshot(),
+		TotalResources:       resources,
+		TotalPrompts:         prompts,
+		DataPlane:            c.dataPlane.Stats(),
+		Mesh: MeshStatus{
+			Enabled:     c.cfg.Mesh.Enabled,
+			Cluster:     c.cfg.Mesh.Cluster,
+			Role:        c.cfg.Mesh.Role,
+			MDNSEnabled: c.cfg.Mesh.MDNS.Enabled,
+			MaxHops:     c.cfg.Mesh.MaxHops,
+			PeerCount:   peerCount,
+		},
+		Organelles: orgs,
+	}
+}
+
+func (c *Cell) handleDiscoveryEvent(ev discovery.Event) {
+	c.logger.Debug("processing discovery event",
+		"type", ev.Type,
+		"source", ev.Source,
+		"server", ev.Server.Name,
+	)
+	switch ev.Type {
+	case discovery.EventAdded, discovery.EventUpdated:
+		if err := c.attachServerWithSource(ev.Server, ev.Source); err != nil {
+			c.logger.Error("failed to attach discovered server",
+				"server", ev.Server.Name,
+				"source", ev.Source,
+				"err", err,
+			)
+		}
+	case discovery.EventRemoved:
+		_ = c.detachServerWithSource(ev.Server.Name, ev.Source)
+	}
+}
+
+func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources []*mcp.Resource, prompts []*mcp.Prompt) {
+	var tags []string
+	if org := c.getOrganelle(serverName); org != nil {
+		tags = org.cfg.Tags
+	}
+	c.reg.ReplaceServerToolsWithTags(serverName, tags, tools)
+	c.reconcileExposedTools()
+
+	resDelta := c.reg.ReplaceServerResources(serverName, resources)
+	if len(resDelta.Removed) > 0 {
+		c.server.RemoveResources(resDelta.Removed...)
+	}
+	for _, entry := range resDelta.Upsert {
+		e := entry
+		c.server.AddResource(e.Resource, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return c.routeResourceRead(ctx, e.QualifiedURI, req)
+		})
+	}
+
+	promptDelta := c.reg.ReplaceServerPrompts(serverName, prompts)
+	if len(promptDelta.Removed) > 0 {
+		c.server.RemovePrompts(promptDelta.Removed...)
+	}
+	for _, entry := range promptDelta.Upsert {
+		e := entry
+		c.server.AddPrompt(e.Prompt, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return c.routePromptGet(ctx, e.QualifiedName, req)
+		})
+	}
+}
+
+func (c *Cell) onOrganelleDisconnect(serverName string) {
+	_, remResources, remPrompts := c.reg.RemoveServer(serverName)
+	c.reconcileExposedTools()
+	if len(remResources) > 0 {
+		c.server.RemoveResources(remResources...)
+	}
+	if len(remPrompts) > 0 {
+		c.server.RemovePrompts(remPrompts...)
+	}
+}
+
+func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	entry, ok := c.reg.LookupTool(qualifiedName)
+	if !ok {
+		return toolErrorResult(fmt.Errorf("tool %q is currently unavailable", qualifiedName)), nil
+	}
+	org := c.getOrganelle(entry.ServerName)
+	if org == nil {
+		return toolErrorResult(fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)), nil
+	}
+
+	var rawArgs json.RawMessage
+	if req != nil && req.Params != nil {
+		rawArgs = req.Params.Arguments
+	}
+
+	// Zero-Copy Data Plane: dereference any `cell-ref://` handles directly before calling downstream.
+	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
+	if err != nil {
+		return toolErrorResult(err), nil
+	}
+
+	res, err := org.CallTool(ctx, entry.OriginalName, resolvedArgs)
+	if err != nil {
+		// Return an MCP tool-level error so a single failing downstream server never breaks
+		// the upstream client's JSON-RPC session.
+		return toolErrorResult(err), nil
+	}
+
+	// Zero-Copy Data Plane: spill bulky outputs (>= threshold) into compact Handle Cards.
+	return c.maybeSpillToolResult(qualifiedName, res), nil
+}
+
+func (c *Cell) routeResourceRead(ctx context.Context, qualifiedURI string, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	entry, ok := c.reg.LookupResource(qualifiedURI)
+	if !ok {
+		return nil, mcp.ResourceNotFoundError(qualifiedURI)
+	}
+	org := c.getOrganelle(entry.ServerName)
+	if org == nil {
+		return nil, mcp.ResourceNotFoundError(qualifiedURI)
+	}
+
+	res, err := org.ReadResource(ctx, entry.OriginalURI)
+	if err != nil {
+		return nil, err
+	}
+	// Rewrite returned content URIs back to cell-scoped URIs for consistency.
+	if res != nil {
+		out := &mcp.ReadResourceResult{
+			Meta:     res.Meta,
+			Contents: make([]*mcp.ResourceContents, len(res.Contents)),
+		}
+		for i, rc := range res.Contents {
+			if rc == nil {
+				continue
+			}
+			copied := *rc
+			if copied.URI != "" {
+				copied.URI = protocol.QualifyResourceURI(entry.ServerName, copied.URI)
+			}
+			out.Contents[i] = &copied
+		}
+		return out, nil
+	}
+	return res, nil
+}
+
+func (c *Cell) routePromptGet(ctx context.Context, qualifiedName string, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	entry, ok := c.reg.LookupPrompt(qualifiedName)
+	if !ok {
+		return nil, fmt.Errorf("prompt %q is currently unavailable", qualifiedName)
+	}
+	org := c.getOrganelle(entry.ServerName)
+	if org == nil {
+		return nil, fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)
+	}
+
+	var args map[string]string
+	if req != nil && req.Params != nil {
+		args = req.Params.Arguments
+	}
+	return org.GetPrompt(ctx, entry.OriginalName, args)
+}
+
+func (c *Cell) getOrganelle(name string) *Organelle {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.organelles[name]
+}
+
+func (c *Cell) registerBuiltinTools() {
+	c.server.AddTool(
+		&mcp.Tool{
+			Name:        "cell__status",
+			Description: "Inspect the Cell-MCP hub health, connected organelles, circuit breakers, and merged capability counts.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			raw, err := json.MarshalIndent(c.Status(), "", "  ")
+			if err != nil {
+				return toolErrorResult(err), nil
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+			}, nil
+		},
+	)
+}
+
+func toolErrorResult(err error) *mcp.CallToolResult {
+	var res mcp.CallToolResult
+	res.SetError(err)
+	return &res
+}

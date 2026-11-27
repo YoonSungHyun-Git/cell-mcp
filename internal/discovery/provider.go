@@ -1,0 +1,66 @@
+package discovery
+
+import (
+	"context"
+
+	"github.com/cell-mcp/cell-mcp/internal/config"
+)
+
+// EventType describes a lifecycle change detected by a Discovery Provider.
+type EventType string
+
+const (
+	EventAdded   EventType = "added"
+	EventUpdated EventType = "updated"
+	EventRemoved EventType = "removed"
+)
+
+// Event is emitted whenever a downstream MCP server or peer Cell is discovered,
+// updated, or disappears.
+type Event struct {
+	Type   EventType
+	Source string // Provider name (e.g. "static", "fsnotify", "docker", "mdns")
+	Server config.ServerConfig
+}
+
+// Provider is the Phase 2/4 auto-discovery sensory organ interface.
+// Implementations watch external sources (config files, plugin folders, Docker daemon,
+// mDNS peers) and stream Events into the Cell orchestrator.
+type Provider interface {
+	Name() string
+	Start(ctx context.Context) (<-chan Event, error)
+}
+
+// StaticProvider emits the initially configured downstream servers from CellConfig.
+type StaticProvider struct {
+	Servers []config.ServerConfig
+}
+
+// NewStaticProvider creates a StaticProvider for Phase 1 bootstrap configuration.
+func NewStaticProvider(servers []config.ServerConfig) *StaticProvider {
+	return &StaticProvider{Servers: servers}
+}
+
+func (p *StaticProvider) Name() string { return "static" }
+
+func (p *StaticProvider) Start(ctx context.Context) (<-chan Event, error) {
+	ch := make(chan Event, len(p.Servers))
+	go func() {
+		defer close(ch)
+		for _, srv := range p.Servers {
+			if !srv.IsEnabled() {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case ch <- Event{
+				Type:   EventAdded,
+				Source: p.Name(),
+				Server: srv,
+			}:
+			}
+		}
+	}()
+	return ch, nil
+}

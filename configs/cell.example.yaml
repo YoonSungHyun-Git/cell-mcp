@@ -1,0 +1,116 @@
+# Cell-MCP Configuration Example (Phase 1 Core + Phase 2-4 Extension Hooks)
+cell:
+  id: "cell-local-01"
+  name: "local-cell-hub"
+  version: "0.1.0"
+  log_level: "info"
+  expose_cell_tools: true # Exposes built-in `cell__status` diagnostics tool
+
+# Upstream Cell Membrane: how Claude / Cursor / CLI / Peer Cells connect to this Cell
+upstream:
+  # Supported: "stdio", "http" (Streamable HTTP), "sse" (Legacy HTTP+SSE)
+  transport: "http"
+  address: "127.0.0.1:8080"
+  endpoint: "/mcp"
+  # Optional bearer token (supports ${ENV_VAR} expansion)
+  auth_token: "${CELL_AUTH_TOKEN}"
+
+# Homeostasis: health pings, circuit breaking, and self-healing restarts
+health:
+  check_interval: 15s
+  connect_timeout: 15s
+  call_timeout: 30s
+  circuit_breaker:
+    failure_threshold: 3
+    recovery_timeout: 30s
+  restart:
+    initial_backoff: 1s
+    max_backoff: 60s
+    max_retries: 0 # 0 = unlimited self-healing
+
+# Metabolism / Semantic Routing (Phase 3 Context Window Optimization)
+routing:
+  # Supported: "direct" | "auto" (switches to meta when tools > meta_threshold) | "meta" | "semantic"
+  mode: "auto"
+  meta_threshold: 50
+  top_k: 10
+  # Optional glob patterns for tools that stay directly exposed even in meta/semantic mode
+  always_expose: []
+
+# Zero-Copy MCP Data Plane (Direct Tool-to-Tool IPC without LLM Context Round-Trip)
+dataplane:
+  enabled: true
+  threshold_bytes: 4096 # Tool outputs >= 4KB spill to cell-ref:// handles with schema+sample
+  max_memory_mb: 256    # LRU memory cap for stored zero-copy blobs
+  ttl: 30m              # Automatic expiration TTL for unused handles
+
+# Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)
+discovery:
+  watch_config: true # Hot-reload this config file on edit without restarting unchanged servers
+  plugin_dirs:
+    - "./plugins"    # Drop *.yaml/*.json manifests or executable MCP binaries here
+  scan_interval: 10s
+  docker:
+    enabled: false   # Auto-attach Docker containers labeled `cell.mcp.enable=true`
+    label_prefix: "cell.mcp"
+    default_host: "127.0.0.1"
+    scan_interval: 10s
+  port_scan:
+    enabled: false   # Auto-probe local ports for MCP endpoints & sibling Cell peers
+    host: "127.0.0.1"
+    ports: ["8081-8090", "18081"]
+    paths: ["/mcp", "/sse"]
+    scan_interval: 15s
+    probe_timeout: 1500ms
+
+# P2P Swarm Mesh (Phase 4 Zero-Config LAN mDNS + Authenticated WAN Peering)
+mesh:
+  enabled: false
+  cluster: "default"         # Only peers in the same cluster form a mesh
+  role: "peer"               # peer | hub (absorbs leaf/peer) | leaf (announces only)
+  auth_token: "${CELL_MESH_TOKEN}" # Shared secret for Bearer auth & HMAC-SHA256 mDNS proofs
+  max_hops: 5                # Prevents transitive routing loops (X-Cell-Hops)
+  mdns:
+    enabled: false
+    multicast_addr: "224.0.0.251:5353"
+    announce_interval: 5s
+    peer_ttl: 15s
+  # Optional explicit WAN / cross-subnet peer Cells (automatically inherit mesh.auth_token)
+  peers: []
+    # - name: "cloud-hub"
+    #   url: "http://10.0.0.5:8080/mcp"
+
+# Downstream Organelles (MCP servers or other Peer Cells absorbed by this Cell)
+servers:
+  # Example 1: Local stdio MCP subprocess (e.g., built-in mock-mcp)
+  - name: "alpha"
+    transport: "stdio"
+    command: "./bin/mock-mcp"
+    args: ["-name", "alpha", "-transport", "stdio"]
+    tags: ["local", "demo"]
+
+  # Example 2: Remote Streamable HTTP MCP server
+  - name: "beta-http"
+    transport: "http"
+    enabled: false
+    url: "http://127.0.0.1:18081/mcp"
+    headers:
+      Authorization: "Bearer ${BETA_API_TOKEN}"
+    tags: ["remote"]
+
+  # Example 3: Legacy HTTP+SSE MCP server
+  - name: "gamma-sse"
+    transport: "sse"
+    enabled: false
+    url: "http://127.0.0.1:18082/sse"
+    tags: ["legacy"]
+
+  # Example 4: Recursive P2P Peer Cell (connect another Cell hub as a downstream organelle)
+  - name: "edge-peer"
+    transport: "http"
+    enabled: false
+    is_peer: true
+    url: "http://10.0.0.5:8080/mcp"
+    headers:
+      Authorization: "Bearer ${PEER_CELL_TOKEN}"
+    tags: ["mesh", "peer"]

@@ -1,0 +1,186 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/cell-mcp/cell-mcp/internal/cell"
+	"github.com/cell-mcp/cell-mcp/internal/config"
+)
+
+const version = "1.2.0-zerocopy"
+
+func main() {
+	var (
+		configPath     = flag.String("config", "", "Path to cell YAML/JSON configuration file")
+		autoMode       = flag.Bool("auto", false, "Zero-config network gateway mode (auto-absorbs Docker, localhost+LAN MCPs, mDNS peers + Web Dashboard)")
+		watch          = flag.Bool("watch", false, "Hot-reload configuration file on changes")
+		pluginDir      = flag.String("plugin-dir", "", "Additional plugin directory to watch for drop-in MCP manifests/binaries")
+		importMCPJSON  = flag.String("import-mcp-json", "", "Comma-separated Claude/Cursor/VSCode mcp.json paths to auto-absorb")
+		dockerScan     = flag.Bool("docker", false, "Enable Docker container MCP auto-discovery (with zero-label auto-probe)")
+		dockerHost     = flag.String("docker-host", "", "Docker daemon target (unix://..., tcp://..., or wsl://[distro])")
+		autoLAN        = flag.Bool("auto-lan", false, "Enable automatic localhost + local IPv4 /24 LAN MCP subnet scan")
+		routingMode    = flag.String("routing-mode", "", "Override routing mode (direct, auto, meta, semantic)")
+		metaThreshold  = flag.Int("meta-threshold", 0, "Override auto-mode tool compression threshold (default 50)")
+		dpThreshold    = flag.Int("dataplane-threshold", 0, "Override Zero-Copy Data Plane spill threshold in bytes (default 4096)")
+		meshEnabled    = flag.Bool("mesh", false, "Enable P2P Cell-to-Cell mesh mode")
+		mdnsEnabled   = flag.Bool("mdns", false, "Enable zero-config LAN mDNS peer discovery & announcement (implies -mesh)")
+		meshCluster   = flag.String("mesh-cluster", "", "Override mesh cluster name (default 'default')")
+		meshRole      = flag.String("mesh-role", "", "Override mesh role (peer, hub, leaf)")
+		meshToken     = flag.String("mesh-token", "", "Override shared mesh authentication token")
+		transport     = flag.String("transport", "", "Override upstream transport (stdio, http, sse)")
+		addr          = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
+		endpoint      = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
+		logLevel      = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
+		syncWait      = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
+		showVer       = flag.Bool("version", false, "Print version and exit")
+	)
+	flag.Parse()
+
+	if *showVer {
+		fmt.Printf("cell-mcp %s\n", version)
+		return
+	}
+
+	var (
+		cfg *config.CellConfig
+		err error
+	)
+	if *configPath != "" {
+		cfg, err = config.LoadFile(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cell-mcp: failed to load config: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		cfg = config.Default()
+	}
+
+	// Apply zero-config auto gateway preset first so explicit flags can still override it.
+	if *autoMode {
+		cfg.EnableAutoGateway()
+	}
+
+	// Apply CLI flag overrides.
+	if *transport != "" {
+		cfg.Upstream.Transport = config.TransportType(strings.ToLower(*transport))
+	}
+	if *addr != "" {
+		cfg.Upstream.Address = *addr
+	}
+	if *endpoint != "" {
+		cfg.Upstream.Endpoint = *endpoint
+	}
+	if *logLevel != "" {
+		cfg.Cell.LogLevel = *logLevel
+	}
+	if *watch {
+		cfg.Discovery.WatchConfig = true
+	}
+	if *pluginDir != "" {
+		cfg.Discovery.PluginDirs = append(cfg.Discovery.PluginDirs, *pluginDir)
+	}
+	if *importMCPJSON != "" {
+		for _, p := range strings.Split(*importMCPJSON, ",") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				cfg.Discovery.ImportMCPJSON = append(cfg.Discovery.ImportMCPJSON, trimmed)
+			}
+		}
+	}
+	if *dockerScan {
+		cfg.Discovery.Docker.Enabled = true
+	}
+	if *dockerHost != "" {
+		cfg.Discovery.Docker.Enabled = true
+		cfg.Discovery.Docker.Host = *dockerHost
+	}
+	if *autoLAN {
+		cfg.Discovery.PortScan.Enabled = true
+		cfg.Discovery.PortScan.AutoLAN = true
+	}
+	if *routingMode != "" {
+		cfg.Routing.Mode = config.RoutingMode(strings.ToLower(*routingMode))
+	}
+	if *metaThreshold > 0 {
+		cfg.Routing.MetaThreshold = *metaThreshold
+	}
+	if *dpThreshold > 0 {
+		cfg.DataPlane.ThresholdBytes = *dpThreshold
+	}
+	if *meshEnabled || *mdnsEnabled {
+		cfg.Mesh.Enabled = true
+	}
+	if *mdnsEnabled {
+		cfg.Mesh.MDNS.Enabled = true
+	}
+	if *meshCluster != "" {
+		cfg.Mesh.Cluster = *meshCluster
+	}
+	if *meshRole != "" {
+		cfg.Mesh.Role = config.MeshRole(strings.ToLower(*meshRole))
+	}
+	if *meshToken != "" {
+		cfg.Mesh.AuthToken = *meshToken
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "cell-mcp: invalid configuration: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Always log to os.Stderr so os.Stdout remains pure JSON-RPC 2.0 in stdio mode.
+	logger := newLogger(cfg.Cell.LogLevel)
+
+	opts := []cell.Option{cell.WithLogger(logger)}
+	if *configPath != "" {
+		opts = append(opts, cell.WithConfigPath(*configPath))
+	}
+
+	c, err := cell.New(cfg, opts...)
+	if err != nil {
+		logger.Error("failed to initialize cell", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := c.Start(ctx); err != nil {
+		logger.Error("failed to start cell", "err", err)
+		os.Exit(1)
+	}
+	defer c.Shutdown()
+
+	if *syncWait > 0 {
+		c.WaitInitialSync(ctx, *syncWait)
+	}
+
+	if err := c.Serve(ctx); err != nil {
+		logger.Error("upstream transport exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func newLogger(levelStr string) *slog.Logger {
+	var level slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: level,
+	}))
+}

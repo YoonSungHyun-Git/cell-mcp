@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cell-mcp Architecture</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --primary: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --purple: #bc8cff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 14px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar h1 { margin: 0; font-size: 18px; font-weight: 700; }
+    .tabs { display: flex; gap: 8px; }
+    .tab {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #0d1117;
+    }
+    .hidden { display: none; }
+    .node { cursor: pointer; transition: opacity 0.15s ease; }
+    .node:hover { opacity: 0.9; }
+    .node-active rect { stroke-width: 2.4 !important; }
+    @keyframes dash { to { stroke-dashoffset: -24; } }
+    .flow-line { stroke-dasharray: 6 6; animation: dash 1.2s linear infinite; }
+    .detail {
+      margin-top: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .detail-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .detail-title { font-size: 14px; font-weight: 700; }
+    .detail-pkg { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: var(--primary); }
+    .detail-desc { margin: 0; font-size: 13px; color: var(--muted); }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 14px;
+    }
+    @media (max-width: 700px) { .metrics { grid-template-columns: 1fr; } }
+    .metric {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .metric .k { font-size: 12px; color: var(--muted); }
+    .metric .v { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 15px; font-weight: 700; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <h1>cell-mcp Architecture</h1>
+      <div class="tabs">
+        <button id="tab-arch" class="tab active" onclick="setTab('arch')">시스템 구조</button>
+        <button id="tab-flow" class="tab" onclick="setTab('flow')">Zero-Copy 데이터 흐름</button>
+      </div>
+    </div>
+
+    <div id="view-arch">
+      <svg viewBox="0 0 860 310" width="100%" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+          </marker>
+          <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+          </marker>
+        </defs>
+
+        <g class="node" data-id="clients" onclick="selectNode('clients')">
+          <rect x="200" y="6" width="460" height="38" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+          <text x="430" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#e6edf3">Upstream Clients &amp; Web UI</text>
+          <text x="430" y="36" text-anchor="middle" font-size="10.5" fill="#8b949e">Antigravity · Claude · Cursor · Dashboard (/) · Peer Cells</text>
+        </g>
+
+        <line x1="430" y1="44" x2="430" y2="60" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)" />
+
+        <rect x="10" y="62" width="840" height="178" rx="12" fill="none" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="5 4" />
+        <text x="24" y="77" font-size="10.5" font-weight="700" fill="#58a6ff">cell-mcp single Go binary (~15MB, no external DB/runtime)</text>
+
+        <g class="node" data-id="membrane" onclick="selectNode('membrane')">
+          <rect x="24" y="85" width="812" height="36" rx="7" fill="#161b22" stroke="#58a6ff" stroke-width="1.3" />
+          <text x="38" y="101" font-size="11.5" font-weight="700" fill="#e6edf3">1. Membrane (internal/membrane · internal/mesh)</text>
+          <text x="38" y="114" font-size="10.5" fill="#8b949e">/mcp (Streamable HTTP) + /sse + stdio · Bearer Auth · X-Cell-Hops Loop Guard · /api/v1/register · Web UI</text>
+        </g>
+
+        <g class="node" data-id="routing" onclick="selectNode('routing')">
+          <rect x="24" y="130" width="258" height="48" rx="7" fill="#161b22" stroke="#bc8cff" stroke-width="1.3" />
+          <text x="36" y="147" font-size="11.5" font-weight="700" fill="#e6edf3">2A. Semantic Router</text>
+          <text x="36" y="161" font-size="10" fill="#8b949e">internal/registry · BM25 + 3-gram</text>
+          <text x="36" y="173" font-size="10" fill="#8b949e">direct / auto(50+) / meta / semantic</text>
+        </g>
+
+        <g class="node node-active" data-id="dataplane" onclick="selectNode('dataplane')">
+          <rect x="294" y="130" width="272" height="48" rx="7" fill="#161b22" stroke="#3fb950" stroke-width="2" />
+          <text x="306" y="147" font-size="11.5" font-weight="700" fill="#3fb950">2B. Zero-Copy Data Plane</text>
+          <text x="306" y="161" font-size="10" fill="#8b949e">internal/dataplane · cell-ref:// + SHA-256</text>
+          <text x="306" y="173" font-size="10" fill="#8b949e">Spill(&ge;4KB) · Schema Resolve · transform/pipe</text>
+        </g>
+
+        <g class="node" data-id="discovery" onclick="selectNode('discovery')">
+          <rect x="578" y="130" width="258" height="48" rx="7" fill="#161b22" stroke="#58a6ff" stroke-width="1.3" />
+          <text x="590" y="147" font-size="11.5" font-weight="700" fill="#e6edf3">2C. Auto-Discovery</text>
+          <text x="590" y="161" font-size="10" fill="#8b949e">Local(3s)+LAN(/24) · Docker(Auto-Probe/WSL)</text>
+          <text x="590" y="173" font-size="10" fill="#8b949e">mDNS(HMAC) · File/Plugin · mcp.json · Push</text>
+        </g>
+
+        <g class="node" data-id="organelle" onclick="selectNode('organelle')">
+          <rect x="24" y="187" width="812" height="44" rx="7" fill="#161b22" stroke="#d29922" stroke-width="1.3" />
+          <text x="38" y="204" font-size="11.5" font-weight="700" fill="#e6edf3">3. Organelle Supervisors (internal/cell · internal/health)</text>
+          <text x="38" y="219" font-size="10.5" fill="#8b949e">Per-server goroutine · Circuit Breaker (Closed/Open/Half-Open) · Ping · Exponential Backoff · list_changed</text>
+        </g>
+
+        <line x1="120" y1="231" x2="120" y2="255" stroke="#8b949e" stroke-width="1.3" marker-end="url(#arr)" />
+        <line x1="325" y1="231" x2="325" y2="255" stroke="#3fb950" stroke-width="1.5" class="flow-line" marker-end="url(#arr-ok)" />
+        <line x1="535" y1="231" x2="535" y2="255" stroke="#3fb950" stroke-width="1.5" class="flow-line" marker-end="url(#arr-ok)" />
+        <line x1="740" y1="231" x2="740" y2="255" stroke="#8b949e" stroke-width="1.3" marker-end="url(#arr)" />
+
+        <g class="node" data-id="downstream" onclick="selectNode('downstream')">
+          <rect x="24" y="257" width="190" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+          <text x="119" y="274" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">Local stdio / mcp.json</text>
+          <text x="119" y="289" text-anchor="middle" font-size="10" fill="#8b949e">child process · stderr isolated</text>
+
+          <rect x="230" y="257" width="190" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+          <text x="325" y="274" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">Docker / WSL Containers</text>
+          <text x="325" y="289" text-anchor="middle" font-size="10" fill="#8b949e">auto-probe · docker exec -i</text>
+
+          <rect x="440" y="257" width="190" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+          <text x="535" y="274" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">LAN HTTP / SSE MCPs</text>
+          <text x="535" y="289" text-anchor="middle" font-size="10" fill="#8b949e">serverInfo.name auto-detect</text>
+
+          <rect x="646" y="257" width="190" height="42" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+          <text x="741" y="274" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">Peer Cell-MCP Nodes</text>
+          <text x="741" y="289" text-anchor="middle" font-size="10" fill="#8b949e">mDNS / WAN recursive peering</text>
+        </g>
+      </svg>
+
+      <div class="detail">
+        <div class="detail-head">
+          <span id="detail-title" class="detail-title"></span>
+          <span id="detail-pkg" class="detail-pkg"></span>
+        </div>
+        <p id="detail-desc" class="detail-desc"></p>
+      </div>
+    </div>
+
+    <div id="view-flow" class="hidden">
+      <svg viewBox="0 0 860 288" width="100%" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="f-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+          </marker>
+          <marker id="f-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+          </marker>
+          <marker id="f-pri" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+          </marker>
+        </defs>
+
+        <rect x="10" y="6" width="840" height="92" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.2" />
+        <text x="24" y="24" font-size="11.5" font-weight="700" fill="#f85149">기존 MCP (Pass-by-Value): 476KB 전체가 LLM 컨텍스트를 왕복 (~238,000 토큰)</text>
+
+        <rect x="30" y="38" width="165" height="44" rx="7" fill="#0d1117" stroke="#30363d" />
+        <text x="112" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP A (warehouse)</text>
+        <text x="112" y="72" text-anchor="middle" font-size="10" fill="#8b949e">3,000 rows (476KB)</text>
+
+        <line x1="195" y1="60" x2="318" y2="60" stroke="#f85149" stroke-width="2.4" marker-end="url(#f-err)" />
+        <text x="256" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">입력 ~119,000 토큰</text>
+
+        <rect x="325" y="38" width="210" height="44" rx="7" fill="#0d1117" stroke="#f85149" />
+        <text x="430" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">LLM Context Window</text>
+        <text x="430" y="72" text-anchor="middle" font-size="10" fill="#f85149">컨텍스트 포화 · 값 변조 가능</text>
+
+        <line x1="535" y1="60" x2="658" y2="60" stroke="#f85149" stroke-width="2.4" marker-end="url(#f-err)" />
+        <text x="596" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">출력 ~119,000 토큰</text>
+
+        <rect x="665" y="38" width="165" height="44" rx="7" fill="#0d1117" stroke="#30363d" />
+        <text x="747" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP B (analytics)</text>
+        <text x="747" y="72" text-anchor="middle" font-size="10" fill="#8b949e">집계 결과</text>
+
+        <rect x="10" y="112" width="840" height="168" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5" />
+        <text x="24" y="131" font-size="11.5" font-weight="700" fill="#3fb950">cell-mcp Zero-Copy Data Plane: LLM은 ~900B 참조 카드만 수신, 원본은 게이트웨이 내부 직결</text>
+
+        <rect x="305" y="144" width="250" height="40" rx="7" fill="#0d1117" stroke="#58a6ff" stroke-width="1.3" />
+        <text x="430" y="161" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">LLM (Control Plane Only)</text>
+        <text x="430" y="175" text-anchor="middle" font-size="10" fill="#58a6ff">recv: cell-ref://dd192a8e66 (~900B) · send: ~10 tok</text>
+
+        <line x1="385" y1="212" x2="385" y2="189" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#f-pri)" />
+        <text x="292" y="203" font-size="9.5" fill="#58a6ff">Handle Card (900B)</text>
+        <line x1="475" y1="184" x2="475" y2="207" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#f-pri)" />
+        <text x="484" y="203" font-size="9.5" fill="#58a6ff">rows: "cell-ref://..."</text>
+
+        <rect x="30" y="214" width="165" height="50" rx="7" fill="#0d1117" stroke="#30363d" />
+        <text x="112" y="235" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP A (bigdata)</text>
+        <text x="112" y="251" text-anchor="middle" font-size="10" fill="#8b949e">raw 476,008 B</text>
+
+        <line x1="195" y1="239" x2="295" y2="239" stroke="#3fb950" stroke-width="2.5" class="flow-line" marker-end="url(#f-ok)" />
+
+        <rect x="302" y="214" width="256" height="50" rx="7" fill="#0d1117" stroke="#3fb950" stroke-width="1.8" />
+        <text x="430" y="233" text-anchor="middle" font-size="11" font-weight="700" fill="#3fb950">Zero-Copy Data Plane (LRU + SHA-256)</text>
+        <text x="430" y="249" text-anchor="middle" font-size="10" fill="#8b949e">cell__ref_transform (0 tok) · schema-aware resolve</text>
+
+        <line x1="558" y1="239" x2="658" y2="239" stroke="#3fb950" stroke-width="2.5" class="flow-line" marker-end="url(#f-ok)" />
+
+        <rect x="665" y="214" width="165" height="50" rx="7" fill="#0d1117" stroke="#30363d" />
+        <text x="747" y="235" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP B (summarize)</text>
+        <text x="747" y="251" text-anchor="middle" font-size="10" fill="#3fb950">SHA-256 exact match</text>
+      </svg>
+
+      <div class="metrics">
+        <div class="metric"><div class="k">실측 컨텍스트 압축</div><div class="v" style="color:var(--ok)">476KB &rarr; 900B (99.8%)</div></div>
+        <div class="metric"><div class="k">실측 절감 토큰</div><div class="v" style="color:var(--primary)">416,277 tokens</div></div>
+        <div class="metric"><div class="k">무결성 검증</div><div class="v">SHA-256 100% match</div></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const details = {
+      clients: {
+        title: 'Upstream Clients & Web UI',
+        pkg: 'MCP Client / Browser',
+        desc: 'Antigravity, Claude Desktop, Cursor 등이 단일 엔드포인트(/mcp, /sse, stdio)로 접속합니다. 브라우저에서 / 를 열면 흡수된 서버 상태, 도구 검색, 테스트 호출, 절감 토큰 수를 바로 확인할 수 있습니다.'
+      },
+      membrane: {
+        title: '1. Membrane',
+        pkg: 'internal/membrane · internal/mesh',
+        desc: '단일 HTTP 포트에서 Streamable HTTP(/mcp)와 Legacy SSE(/sse)를 동시 서빙합니다. Bearer 인증, X-Cell-Hops 순환 루프 차단(508), 셀프 등록 API(POST /api/v1/register)를 처리합니다.'
+      },
+      routing: {
+        title: '2A. Semantic Router',
+        pkg: 'internal/registry · internal/cell/metabolism.go',
+        desc: '필드 가중 BM25와 문자 3-gram 유사도로 도구를 검색합니다. 도구 수가 임계치(기본 50개)를 넘으면 auto 모드가 meta 압축 모드로 전환되고, search_tools/execute_tool은 상시 노출됩니다.'
+      },
+      dataplane: {
+        title: '2B. Zero-Copy Data Plane',
+        pkg: 'internal/dataplane · internal/cell/dataplane_bridge.go',
+        desc: '4KB 이상 도구 출력을 LRU+TTL 메모리에 저장하고 LLM에는 구조 요약과 cell-ref:// 핸들만 전달합니다. 다음 도구 호출 시 대상 InputSchema 타입(array/object vs string)에 맞춰 원본을 자동 주입합니다.'
+      },
+      discovery: {
+        title: '2C. Auto-Discovery',
+        pkg: 'internal/discovery',
+        desc: '로컬(3초 고속 루프) + LAN(/24 백그라운드 스캔), Docker(무라벨 자동 프로빙, WSL wsl://, docker exec stdio), mDNS(RFC 6762 + HMAC-SHA256), 파일/플러그인 감시(fsnotify), mcp.json 임포트, Push API를 지원합니다.'
+      },
+      organelle: {
+        title: '3. Organelle Supervisors',
+        pkg: 'internal/cell/organelle.go · internal/health',
+        desc: '하위 MCP 서버마다 별도 고루틴을 띄워 Ping 헬스체크, Circuit Breaker 격리, 지수 백오프 자동 재시작을 담당합니다. 한 서버가 죽어도 나머지 세션은 유지됩니다.'
+      },
+      downstream: {
+        title: 'Downstream MCP Servers & Peer Cells',
+        pkg: 'stdio · Streamable HTTP · Legacy SSE · Peer',
+        desc: '기존 MCP 서버를 수정 없이 그대로 붙입니다. 다른 cell-mcp 인스턴스를 하위 서버처럼 재귀 연결할 수도 있습니다.'
+      }
+    };
+    function selectNode(id) {
+      const d = details[id];
+      if (!d) return;
+      document.querySelectorAll('#view-arch .node').forEach(el => {
+        el.classList.toggle('node-active', el.dataset.id === id);
+      });
+      document.getElementById('detail-title').textContent = d.title;
+      document.getElementById('detail-pkg').textContent = d.pkg;
+      document.getElementById('detail-desc').textContent = d.desc;
+    }
+    function setTab(tab) {
+      const isArch = tab === 'arch';
+      document.getElementById('view-arch').classList.toggle('hidden', !isArch);
+      document.getElementById('view-flow').classList.toggle('hidden', isArch);
+      document.getElementById('tab-arch').classList.toggle('active', isArch);
+      document.getElementById('tab-flow').classList.toggle('active', !isArch);
+    }
+    selectNode('dataplane');
+  </script>
+</body>
+</html>

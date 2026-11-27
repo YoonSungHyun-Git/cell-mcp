@@ -1,0 +1,353 @@
+package membrane
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/cell-mcp/cell-mcp/internal/mesh"
+)
+
+// UpstreamOptions configures the upstream Cell Membrane listener and gateway control plane.
+type UpstreamOptions struct {
+	Config          config.UpstreamConfig
+	CellID          string
+	MaxHops         int
+	Server          *mcp.Server
+	StatusFunc      func() any
+	RegisterFunc    func(srv config.ServerConfig, ttl time.Duration) error
+	UnregisterFunc  func(name string) error
+	SearchToolsFunc func(ctx context.Context, query string, limit int) any
+	CallToolFunc    func(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error)
+	OnListen        func(boundAddr string)
+	Logger          *slog.Logger
+}
+
+// BuildUpstreamHTTPHandler constructs the HTTP mux serving the MCP endpoint
+// (Streamable HTTP or legacy SSE) alongside /healthz and /status observability endpoints.
+func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
+	if opts.Server == nil {
+		return nil, fmt.Errorf("upstream MCP server is nil")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	var mcpHandler http.Handler
+	switch opts.Config.Transport {
+	case config.TransportHTTP:
+		mcpHandler = mcp.NewStreamableHTTPHandler(
+			func(*http.Request) *mcp.Server { return opts.Server },
+			&mcp.StreamableHTTPOptions{
+				Logger: logger,
+			},
+		)
+	case config.TransportSSE:
+		mcpHandler = mcp.NewSSEHandler(
+			func(*http.Request) *mcp.Server { return opts.Server },
+			nil,
+		)
+	default:
+		return nil, fmt.Errorf("transport %q is not an HTTP transport", opts.Config.Transport)
+	}
+
+	// Wrap MCP endpoint with mesh loop detection + hop propagation and optional bearer auth.
+	protectedMCP := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config.AuthToken, mcpHandler))
+
+	endpoint := opts.Config.Endpoint
+	if endpoint == "" {
+		if opts.Config.Transport == config.TransportSSE {
+			endpoint = "/sse"
+		} else {
+			endpoint = "/mcp"
+		}
+	}
+	if !strings.HasPrefix(endpoint, "/") {
+		endpoint = "/" + endpoint
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle(endpoint, protectedMCP)
+	// Also route subpath requests (e.g., SSE session message callbacks under endpoint/).
+	if !strings.HasSuffix(endpoint, "/") {
+		mux.Handle(endpoint+"/", protectedMCP)
+	}
+
+	// Dual-protocol gateway: when serving Streamable HTTP at /mcp, also expose Legacy SSE
+	// at /sse on the same port so both modern and legacy MCP clients connect effortlessly.
+	if opts.Config.Transport == config.TransportHTTP && endpoint != "/sse" {
+		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return opts.Server }, nil)
+		protectedSSE := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config.AuthToken, sseHandler))
+		mux.Handle("/sse", protectedSSE)
+		mux.Handle("/sse/", protectedSSE)
+	}
+
+	// Built-in Gateway Web Dashboard.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/ui" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(dashboardHTML))
+	})
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":  "ok",
+			"cell_id": opts.CellID,
+		})
+	})
+
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if opts.StatusFunc == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"cell_id": opts.CellID})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(opts.StatusFunc())
+	})
+
+	// Active Network Self-Registration API: POST /api/v1/register, DELETE /api/v1/register/{name}
+	mux.HandleFunc("/api/v1/register", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if opts.RegisterFunc == nil {
+			http.Error(w, "registration not enabled", http.StatusNotImplemented)
+			return
+		}
+		var req struct {
+			config.ServerConfig
+			TTLSeconds int `json:"ttl_seconds"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, fmt.Sprintf("invalid JSON body: %v", err), http.StatusBadRequest)
+			return
+		}
+		ttl := time.Duration(req.TTLSeconds) * time.Second
+		if err := opts.RegisterFunc(req.ServerConfig, ttl); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "registered",
+			"name":   req.ServerConfig.Name,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/register/", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodDelete {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if opts.UnregisterFunc == nil {
+			http.Error(w, "unregistration not enabled", http.StatusNotImplemented)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/api/v1/register/")
+		if name == "" {
+			http.Error(w, "server name required", http.StatusBadRequest)
+			return
+		}
+		if err := opts.UnregisterFunc(name); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "unregistered",
+			"name":   name,
+		})
+	})
+
+	// Unified Tool Catalog Search API (powers Dashboard & external inspectors).
+	mux.HandleFunc("/api/v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if opts.SearchToolsFunc == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []any{}})
+			return
+		}
+		q := r.URL.Query().Get("q")
+		limit := 50
+		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+			var parsed int
+			if _, err := fmt.Sscanf(rawLimit, "%d", &parsed); err == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+		_ = json.NewEncoder(w).Encode(opts.SearchToolsFunc(r.Context(), q, limit))
+	})
+
+	// Live Tool Execution API (for Dashboard testing & REST bridges).
+	mux.HandleFunc("/api/v1/tools/call", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if opts.CallToolFunc == nil {
+			http.Error(w, "tool call not enabled", http.StatusNotImplemented)
+			return
+		}
+		var req struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+			http.Error(w, fmt.Sprintf("invalid JSON: %v", err), http.StatusBadRequest)
+			return
+		}
+		res, err := opts.CallToolFunc(r.Context(), req.Name, req.Arguments)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+
+	return mux, nil
+}
+
+// ServeUpstream starts the configured upstream transport and blocks until ctx is cancelled
+// or a fatal transport error occurs.
+func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	switch opts.Config.Transport {
+	case config.TransportStdio:
+		logger.Info("serving upstream MCP over stdio", "cell_id", opts.CellID)
+		err := opts.Server.Run(ctx, &mcp.StdioTransport{})
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+
+	case config.TransportHTTP, config.TransportSSE:
+		handler, err := BuildUpstreamHTTPHandler(opts)
+		if err != nil {
+			return err
+		}
+		ln, err := net.Listen("tcp", opts.Config.Address)
+		if err != nil {
+			return fmt.Errorf("listening on %s: %w", opts.Config.Address, err)
+		}
+		if opts.OnListen != nil {
+			opts.OnListen(ln.Addr().String())
+		}
+		srv := &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		logger.Info("serving upstream MCP over HTTP",
+			"cell_id", opts.CellID,
+			"transport", opts.Config.Transport,
+			"addr", ln.Addr().String(),
+			"endpoint", opts.Config.Endpoint,
+		)
+
+		errCh := make(chan error, 1)
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+				return
+			}
+			errCh <- nil
+		}()
+
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutdownCtx)
+			return <-errCh
+		case err := <-errCh:
+			return err
+		}
+
+	default:
+		return fmt.Errorf("unsupported upstream transport %q", opts.Config.Transport)
+	}
+}
+
+func withBearerAuth(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !checkBearer(r, token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="cell-mcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func checkBearer(r *http.Request, expected string) bool {
+	authz := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(authz, prefix) {
+		return false
+	}
+	provided := strings.TrimPrefix(authz, prefix)
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+func withMeshLoopGuard(cellID string, maxHops int, next http.Handler) http.Handler {
+	if cellID == "" {
+		return next
+	}
+	if maxHops <= 0 {
+		maxHops = mesh.DefaultMaxHops
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops := mesh.ParseHops(r.Header.Get(mesh.HopHeader))
+		if mesh.CheckLoop(hops, cellID, maxHops) {
+			http.Error(w, fmt.Sprintf("mesh routing loop detected for cell %s (hops=%s)", cellID, mesh.FormatHops(hops)), http.StatusLoopDetected)
+			return
+		}
+		if len(hops) > 0 {
+			r = r.WithContext(mesh.WithIncomingHops(r.Context(), hops))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
