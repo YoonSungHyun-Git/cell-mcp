@@ -99,8 +99,9 @@
     <div class="topbar">
       <h1>cell-mcp Architecture</h1>
       <div class="tabs">
-        <button id="tab-arch" class="tab active" onclick="setTab('arch')">시스템 구조</button>
-        <button id="tab-flow" class="tab" onclick="setTab('flow')">Zero-Copy 데이터 흐름</button>
+        <button id="tab-arch" class="tab active" onclick="setTab('arch')">System Layers</button>
+        <button id="tab-flow" class="tab" onclick="setTab('flow')">Zero-Copy Flow</button>
+        <button id="lang-btn" class="tab" onclick="toggleLang()">KO</button>
       </div>
     </div>
 
@@ -207,28 +208,28 @@
         </defs>
 
         <rect x="10" y="6" width="840" height="92" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.2" />
-        <text x="24" y="24" font-size="11.5" font-weight="700" fill="#f85149">기존 MCP (Pass-by-Value): 476KB 전체가 LLM 컨텍스트를 왕복 (~238,000 토큰)</text>
+        <text id="flow-trad-title" x="24" y="24" font-size="11.5" font-weight="700" fill="#f85149">Traditional MCP (Pass-by-Value): 476KB round-trips through LLM context (~238,000 tokens)</text>
 
         <rect x="30" y="38" width="165" height="44" rx="7" fill="#0d1117" stroke="#30363d" />
         <text x="112" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP A (warehouse)</text>
         <text x="112" y="72" text-anchor="middle" font-size="10" fill="#8b949e">3,000 rows (476KB)</text>
 
         <line x1="195" y1="60" x2="318" y2="60" stroke="#f85149" stroke-width="2.4" marker-end="url(#f-err)" />
-        <text x="256" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">입력 ~119,000 토큰</text>
+        <text id="flow-in-lbl" x="256" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">~119k input tokens</text>
 
         <rect x="325" y="38" width="210" height="44" rx="7" fill="#0d1117" stroke="#f85149" />
         <text x="430" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">LLM Context Window</text>
-        <text x="430" y="72" text-anchor="middle" font-size="10" fill="#f85149">컨텍스트 포화 · 값 변조 가능</text>
+        <text id="flow-ctx-lbl" x="430" y="72" text-anchor="middle" font-size="10" fill="#f85149">context bloat · drift risk</text>
 
         <line x1="535" y1="60" x2="658" y2="60" stroke="#f85149" stroke-width="2.4" marker-end="url(#f-err)" />
-        <text x="596" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">출력 ~119,000 토큰</text>
+        <text id="flow-out-lbl" x="596" y="52" text-anchor="middle" font-size="10" font-weight="700" fill="#f85149">~119k output tokens</text>
 
         <rect x="665" y="38" width="165" height="44" rx="7" fill="#0d1117" stroke="#30363d" />
         <text x="747" y="57" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">MCP B (analytics)</text>
-        <text x="747" y="72" text-anchor="middle" font-size="10" fill="#8b949e">집계 결과</text>
+        <text x="747" y="72" text-anchor="middle" font-size="10" fill="#8b949e">aggregated result</text>
 
         <rect x="10" y="112" width="840" height="168" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5" />
-        <text x="24" y="131" font-size="11.5" font-weight="700" fill="#3fb950">cell-mcp Zero-Copy Data Plane: LLM은 ~900B 참조 카드만 수신, 원본은 게이트웨이 내부 직결</text>
+        <text id="flow-zc-title" x="24" y="131" font-size="11.5" font-weight="700" fill="#3fb950">cell-mcp Zero-Copy Data Plane: LLM sees ~900B handle card; raw bytes move tool-to-tool</text>
 
         <rect x="305" y="144" width="250" height="40" rx="7" fill="#0d1117" stroke="#58a6ff" stroke-width="1.3" />
         <text x="430" y="161" text-anchor="middle" font-size="11" font-weight="700" fill="#e6edf3">LLM (Control Plane Only)</text>
@@ -257,53 +258,144 @@
       </svg>
 
       <div class="metrics">
-        <div class="metric"><div class="k">실측 컨텍스트 압축</div><div class="v" style="color:var(--ok)">476KB &rarr; 900B (99.8%)</div></div>
-        <div class="metric"><div class="k">실측 절감 토큰</div><div class="v" style="color:var(--primary)">416,277 tokens</div></div>
-        <div class="metric"><div class="k">무결성 검증</div><div class="v">SHA-256 100% match</div></div>
+        <div class="metric"><div id="m1-k" class="k">Measured Context Reduction</div><div class="v" style="color:var(--ok)">476KB &rarr; 900B (99.8%)</div></div>
+        <div class="metric"><div id="m2-k" class="k">Measured Tokens Saved</div><div class="v" style="color:var(--primary)">416,277 tokens</div></div>
+        <div class="metric"><div id="m3-k" class="k">Integrity Check</div><div class="v">SHA-256 100% match</div></div>
       </div>
     </div>
   </div>
 
   <script>
-    const details = {
-      clients: {
-        title: 'Upstream Clients & Web UI',
-        pkg: 'MCP Client / Browser',
-        desc: 'Antigravity, Claude Desktop, Cursor 등이 단일 엔드포인트(/mcp, /sse, stdio)로 접속합니다. 브라우저에서 / 를 열면 흡수된 서버 상태, 도구 검색, 테스트 호출, 절감 토큰 수를 바로 확인할 수 있습니다.'
+    let lang = 'en';
+    let currentNode = 'dataplane';
+
+    const i18n = {
+      en: {
+        tabArch: 'System Layers',
+        tabFlow: 'Zero-Copy Flow',
+        langBtn: 'KO',
+        tradTitle: 'Traditional MCP (Pass-by-Value): 476KB round-trips through LLM context (~238,000 tokens)',
+        inLbl: '~119k input tokens',
+        outLbl: '~119k output tokens',
+        ctxLbl: 'context bloat · drift risk',
+        zcTitle: 'cell-mcp Zero-Copy Data Plane: LLM sees ~900B handle card; raw bytes move tool-to-tool',
+        m1: 'Measured Context Reduction',
+        m2: 'Measured Tokens Saved',
+        m3: 'Integrity Check',
+        details: {
+          clients: {
+            title: 'Upstream Clients & Web UI',
+            pkg: 'MCP Client / Browser',
+            desc: 'Antigravity, Claude Desktop, and Cursor connect through a single endpoint (/mcp, /sse, or stdio). Opening / in a browser serves the built-in dashboard for server health, tool search, live testing, and token savings.'
+          },
+          membrane: {
+            title: '1. Membrane',
+            pkg: 'internal/membrane · internal/mesh',
+            desc: 'Serves Streamable HTTP (/mcp) and Legacy SSE (/sse) on one port, enforcing Bearer auth, transitive X-Cell-Hops loop detection (508), and the push registration API (POST /api/v1/register).'
+          },
+          routing: {
+            title: '2A. Semantic Router',
+            pkg: 'internal/registry · internal/cell/metabolism.go',
+            desc: 'Ranks tools using field-weighted BM25 and character 3-gram cosine similarity. Auto mode compresses tools/list above meta_threshold (default 50) while keeping search_tools and execute_tool always available.'
+          },
+          dataplane: {
+            title: '2B. Zero-Copy Data Plane',
+            pkg: 'internal/dataplane · internal/cell/dataplane_bridge.go',
+            desc: 'Spills tool outputs >= 4KB into an LRU+TTL store and returns a schema/sample handle card (cell-ref://). Resolves handles directly into downstream arguments matching target InputSchema types (array/object vs string).'
+          },
+          discovery: {
+            title: '2C. Auto-Discovery',
+            pkg: 'internal/discovery',
+            desc: 'Combines fast localhost scanning (3s) + LAN /24 background sweeps, unlabeled Docker auto-probing (with WSL wsl:// and docker exec stdio), mDNS (RFC 6762 + HMAC), fsnotify config/plugin watchers, mcp.json import, and Push API.'
+          },
+          organelle: {
+            title: '3. Organelle Supervisors',
+            pkg: 'internal/cell/organelle.go · internal/health',
+            desc: 'Supervises each downstream server in an isolated goroutine with Ping health checks, a Circuit Breaker, and jittered exponential backoff restarts so one failing server never breaks the hub.'
+          },
+          downstream: {
+            title: 'Downstream MCP Servers & Peer Cells',
+            pkg: 'stdio · Streamable HTTP · Legacy SSE · Peer',
+            desc: 'Works with existing MCP servers with zero code changes. Other cell-mcp nodes can also be attached recursively as downstream peers.'
+          }
+        }
       },
-      membrane: {
-        title: '1. Membrane',
-        pkg: 'internal/membrane · internal/mesh',
-        desc: '단일 HTTP 포트에서 Streamable HTTP(/mcp)와 Legacy SSE(/sse)를 동시 서빙합니다. Bearer 인증, X-Cell-Hops 순환 루프 차단(508), 셀프 등록 API(POST /api/v1/register)를 처리합니다.'
-      },
-      routing: {
-        title: '2A. Semantic Router',
-        pkg: 'internal/registry · internal/cell/metabolism.go',
-        desc: '필드 가중 BM25와 문자 3-gram 유사도로 도구를 검색합니다. 도구 수가 임계치(기본 50개)를 넘으면 auto 모드가 meta 압축 모드로 전환되고, search_tools/execute_tool은 상시 노출됩니다.'
-      },
-      dataplane: {
-        title: '2B. Zero-Copy Data Plane',
-        pkg: 'internal/dataplane · internal/cell/dataplane_bridge.go',
-        desc: '4KB 이상 도구 출력을 LRU+TTL 메모리에 저장하고 LLM에는 구조 요약과 cell-ref:// 핸들만 전달합니다. 다음 도구 호출 시 대상 InputSchema 타입(array/object vs string)에 맞춰 원본을 자동 주입합니다.'
-      },
-      discovery: {
-        title: '2C. Auto-Discovery',
-        pkg: 'internal/discovery',
-        desc: '로컬(3초 고속 루프) + LAN(/24 백그라운드 스캔), Docker(무라벨 자동 프로빙, WSL wsl://, docker exec stdio), mDNS(RFC 6762 + HMAC-SHA256), 파일/플러그인 감시(fsnotify), mcp.json 임포트, Push API를 지원합니다.'
-      },
-      organelle: {
-        title: '3. Organelle Supervisors',
-        pkg: 'internal/cell/organelle.go · internal/health',
-        desc: '하위 MCP 서버마다 별도 고루틴을 띄워 Ping 헬스체크, Circuit Breaker 격리, 지수 백오프 자동 재시작을 담당합니다. 한 서버가 죽어도 나머지 세션은 유지됩니다.'
-      },
-      downstream: {
-        title: 'Downstream MCP Servers & Peer Cells',
-        pkg: 'stdio · Streamable HTTP · Legacy SSE · Peer',
-        desc: '기존 MCP 서버를 수정 없이 그대로 붙입니다. 다른 cell-mcp 인스턴스를 하위 서버처럼 재귀 연결할 수도 있습니다.'
+      ko: {
+        tabArch: '시스템 구조',
+        tabFlow: 'Zero-Copy 데이터 흐름',
+        langBtn: 'EN',
+        tradTitle: '기존 MCP (Pass-by-Value): 476KB 전체가 LLM 컨텍스트를 왕복 (~238,000 토큰)',
+        inLbl: '입력 ~119,000 토큰',
+        outLbl: '출력 ~119,000 토큰',
+        ctxLbl: '컨텍스트 포화 · 값 변조 가능',
+        zcTitle: 'cell-mcp Zero-Copy Data Plane: LLM은 ~900B 참조 카드만 수신, 원본은 게이트웨이 내부 직결',
+        m1: '실측 컨텍스트 압축',
+        m2: '실측 절감 토큰',
+        m3: '무결성 검증',
+        details: {
+          clients: {
+            title: 'Upstream Clients & Web UI',
+            pkg: 'MCP Client / Browser',
+            desc: 'Antigravity, Claude Desktop, Cursor 등이 단일 엔드포인트(/mcp, /sse, stdio)로 접속합니다. 브라우저에서 / 를 열면 흡수된 서버 상태, 도구 검색, 테스트 호출, 절감 토큰 수를 바로 확인할 수 있습니다.'
+          },
+          membrane: {
+            title: '1. Membrane',
+            pkg: 'internal/membrane · internal/mesh',
+            desc: '단일 HTTP 포트에서 Streamable HTTP(/mcp)와 Legacy SSE(/sse)를 동시 서빙합니다. Bearer 인증, X-Cell-Hops 순환 루프 차단(508), 셀프 등록 API(POST /api/v1/register)를 처리합니다.'
+          },
+          routing: {
+            title: '2A. Semantic Router',
+            pkg: 'internal/registry · internal/cell/metabolism.go',
+            desc: '필드 가중 BM25와 문자 3-gram 유사도로 도구를 검색합니다. 도구 수가 임계치(기본 50개)를 넘으면 auto 모드가 meta 압축 모드로 전환되고, search_tools/execute_tool은 상시 노출됩니다.'
+          },
+          dataplane: {
+            title: '2B. Zero-Copy Data Plane',
+            pkg: 'internal/dataplane · internal/cell/dataplane_bridge.go',
+            desc: '4KB 이상 도구 출력을 LRU+TTL 메모리에 저장하고 LLM에는 구조 요약과 cell-ref:// 핸들만 전달합니다. 다음 도구 호출 시 대상 InputSchema 타입(array/object vs string)에 맞춰 원본을 자동 주입합니다.'
+          },
+          discovery: {
+            title: '2C. Auto-Discovery',
+            pkg: 'internal/discovery',
+            desc: '로컬(3초 고속 루프) + LAN(/24 백그라운드 스캔), Docker(무라벨 자동 프로빙, WSL wsl://, docker exec stdio), mDNS(RFC 6762 + HMAC-SHA256), 파일/플러그인 감시(fsnotify), mcp.json 임포트, Push API를 지원합니다.'
+          },
+          organelle: {
+            title: '3. Organelle Supervisors',
+            pkg: 'internal/cell/organelle.go · internal/health',
+            desc: '하위 MCP 서버마다 별도 고루틴을 띄워 Ping 헬스체크, Circuit Breaker 격리, 지수 백오프 자동 재시작을 담당합니다. 한 서버가 죽어도 나머지 세션은 유지됩니다.'
+          },
+          downstream: {
+            title: 'Downstream MCP Servers & Peer Cells',
+            pkg: 'stdio · Streamable HTTP · Legacy SSE · Peer',
+            desc: '기존 MCP 서버를 수정 없이 그대로 붙입니다. 다른 cell-mcp 인스턴스를 하위 서버처럼 재귀 연결할 수도 있습니다.'
+          }
+        }
       }
     };
+
+    function applyLang() {
+      const t = i18n[lang];
+      document.getElementById('tab-arch').textContent = t.tabArch;
+      document.getElementById('tab-flow').textContent = t.tabFlow;
+      document.getElementById('lang-btn').textContent = t.langBtn;
+      document.getElementById('flow-trad-title').textContent = t.tradTitle;
+      document.getElementById('flow-in-lbl').textContent = t.inLbl;
+      document.getElementById('flow-out-lbl').textContent = t.outLbl;
+      document.getElementById('flow-ctx-lbl').textContent = t.ctxLbl;
+      document.getElementById('flow-zc-title').textContent = t.zcTitle;
+      document.getElementById('m1-k').textContent = t.m1;
+      document.getElementById('m2-k').textContent = t.m2;
+      document.getElementById('m3-k').textContent = t.m3;
+      selectNode(currentNode);
+    }
+
+    function toggleLang() {
+      lang = lang === 'en' ? 'ko' : 'en';
+      applyLang();
+    }
+
     function selectNode(id) {
-      const d = details[id];
+      currentNode = id;
+      const d = i18n[lang].details[id];
       if (!d) return;
       document.querySelectorAll('#view-arch .node').forEach(el => {
         el.classList.toggle('node-active', el.dataset.id === id);
@@ -312,6 +404,7 @@
       document.getElementById('detail-pkg').textContent = d.pkg;
       document.getElementById('detail-desc').textContent = d.desc;
     }
+
     function setTab(tab) {
       const isArch = tab === 'arch';
       document.getElementById('view-arch').classList.toggle('hidden', !isArch);
@@ -319,7 +412,8 @@
       document.getElementById('tab-arch').classList.toggle('active', isArch);
       document.getElementById('tab-flow').classList.toggle('active', !isArch);
     }
-    selectNode('dataplane');
+
+    applyLang();
   </script>
 </body>
 </html>

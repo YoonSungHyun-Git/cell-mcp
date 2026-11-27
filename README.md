@@ -1,28 +1,30 @@
 # cell-mcp
 
-로컬, Docker, WSL, 같은 네트워크(LAN)에 흩어져 있는 MCP 서버들을 수동 설정 없이 자동으로 묶어 단일 엔드포인트로 노출하는 Go 기반 MCP 게이트웨이입니다.
+English | [한국어](README.ko.md)
 
-대용량 도구 응답이 LLM 컨텍스트 창을 왕복하지 않도록 **Zero-Copy Data Plane(`cell-ref://`)** 을 내장해, 기존 MCP 서버 코드를 수정하지 않고도 도구 간 데이터를 직접 전달할 수 있습니다.
+Single-binary Go gateway that discovers MCP servers running locally, in Docker/WSL, or on the same LAN and exposes them through one unified endpoint.
 
----
-
-## 왜 만들었나
-
-MCP 서버를 여러 개 쓰다 보면 보통 세 가지 문제가 생깁니다.
-
-1. **설정 중복**: Claude, Cursor, Antigravity 등 클라이언트마다 `mcp.json`과 포트/실행 커맨드를 계속 맞춰야 합니다.
-2. **컨텍스트 포화**: 도구가 수십 개만 넘어가도 스키마만으로 토큰을 크게 잡아먹고, DB 조회나 로그처럼 수백 KB짜리 출력이 나오면 LLM이 그걸 읽고 다음 도구로 넘기는 과정에서 토큰 비용과 환각이 급증합니다.
-3. **장애 전파**: 하위 `stdio` 프로세스 하나가 죽거나 응답이 멈추면 클라이언트 세션 전체가 꼬입니다.
-
-`cell-mcp`는 DB나 외부 런타임 없는 단일 Go 바이너리(~15MB)로 이 세 가지를 게이트웨이 단에서 처리합니다.
+It also includes a **Zero-Copy Data Plane (`cell-ref://`)** so large tool outputs do not have to round-trip through the LLM context window when passing data from one MCP server to another—without modifying existing MCP servers.
 
 ---
 
-## 아키텍처
+## Problem
 
-인터랙티브 다이어그램은 [docs/architecture.html](docs/architecture.html) 을 브라우저로 열어 확인할 수 있습니다.
+Running more than a handful of MCP servers usually hits three issues:
 
-### 전체 구조
+1. **Repeated config**: Maintaining separate `mcp.json` files and process setups across Antigravity, Claude Desktop, Cursor, and CLI agents.
+2. **Context bloat and transcription errors**: Exposing dozens of tool schemas eats context, and passing a few hundred KB of JSON/logs from tool A to tool B forces the LLM to ingest and re-emit all of it.
+3. **Fragile sessions**: A single hung or crashed `stdio` MCP subprocess can break the client session.
+
+`cell-mcp` handles these at the gateway layer in a ~15MB static binary with no external database or runtime dependencies.
+
+---
+
+## Architecture
+
+An interactive diagram is available in [docs/architecture.html](docs/architecture.html).
+
+### System Overview
 
 ```mermaid
 flowchart TD
@@ -45,9 +47,9 @@ flowchart TD
     O -->|"HTTP + X-Cell-Hops"| S4["Peer cell-mcp Nodes"]
 ```
 
-### Zero-Copy Data Plane 동작 흐름
+### Zero-Copy Data Plane Flow
 
-기존 MCP는 도구 A의 출력이 무조건 LLM 컨텍스트를 통과해 도구 B로 넘어갑니다. `cell-mcp`는 임계치(기본 4KB) 이상 출력을 메모리에 잡아두고 LLM에는 핸들과 구조 요약만 넘깁니다.
+When a downstream tool returns a payload above the threshold (default `4KB`), `cell-mcp` stores the raw bytes in a bounded LRU+TTL store and sends the LLM a compact handle card containing the schema, sample rows, and a `cell-ref://` URI.
 
 ```mermaid
 sequenceDiagram
@@ -59,104 +61,104 @@ sequenceDiagram
     LLM->>GW: call bigdata__generate_dataset(rows=3000)
     GW->>A: generate_dataset(rows=3000)
     A-->>GW: 476,008 bytes JSON (3,000 rows)
-    Note over GW: LRU 저장 + SHA-256 계산 + 스키마/샘플 추출
+    Note over GW: Store in LRU + SHA-256 + extract schema/sample
     GW-->>LLM: Handle Card (~900B, ref="cell-ref://dd192a8e66")
 
     LLM->>GW: call cell__ref_transform(ref, region=="KR", sort_by="revenue")
-    Note over GW: 게이트웨이 내부 결정론적 필터링 (LLM 토큰 0)
+    Note over GW: Filter/sort inside gateway (0 LLM tokens)
     GW-->>LLM: New Handle ("cell-ref://8b8a2a7601", 750 rows)
 
     LLM->>GW: call bigdata__summarize_dataset(rows="cell-ref://8b8a2a7601")
-    Note over GW: 대상 InputSchema(array) 확인 후 원본 JSON 직접 주입
+    Note over GW: Check target InputSchema(array) & inject native JSON
     GW->>B: summarize_dataset(rows=[...750 rows raw JSON...])
     B-->>GW: {"row_count": 750, "total_revenue": 36686000}
     GW-->>LLM: {"row_count": 750, "total_revenue": 36686000}
 ```
 
-실측 기준(3,000행, 476KB JSON 생성 → 무결성 해시 검증 → 전체 집계 → KR 필터링 → 필터 집계):
-- LLM 수신 크기: `476,008 B` → `~900 B` (약 99.8% 감소)
-- Zero-Copy 직결 전송: `1.07 MB` (4회), 절감 추정 토큰: `416,277 tokens`
-- 원본 대조: `SHA-256` 비트 단위 100% 일치
+Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summarize_dataset` -> `cell__ref_transform` -> `summarize_dataset`):
+- Payload seen by LLM: `476,008 B` -> `~900 B` (~99.8% reduction)
+- Zero-copy bytes transferred directly between tools: `1.07 MB` (4 hops), estimated `416,277` tokens saved
+- Payload integrity: bit-for-bit `SHA-256` match
 
 ---
 
-## 주요 기능
+## Features
 
-### 1. 자동 흡수 (Auto-Discovery)
-- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, 같은 네트워크의 IPv4 `/24` 대역은 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여합니다.
-- **Docker 무라벨 프로빙 & WSL 지원**: `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙합니다(DB/SSH 등 인프라 포트는 스킵). Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔할 수 있고, `cell.mcp.transport=stdio` + `cell.mcp.command` 라벨로 `docker exec -i` 연결도 지원합니다.
-- **셀프 등록 API**: `POST /api/v1/register` (TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다.
-- **파일 / 플러그인 / `mcp.json` 감시**: `cell.yaml` 핫리로드, 플러그인 폴더 내 매니페스트·실행 파일 감시, 기존 Claude/Cursor/VS Code의 `{"mcpServers": {...}}` JSON 자동 임포트를 지원합니다.
-- **mDNS P2P 군집화**: 외부 라이브러리 없이 RFC 6762 `_cell-mcp._tcp.local.` mDNS 광고/탐색을 구현했습니다. 공유 토큰 원문을 LAN에 노출하지 않고 `HMAC-SHA256` 증명으로 검증하며, `X-Cell-Hops` 헤더로 다중 홉 순환 루프(`508 Loop Detected`)를 막습니다.
+### Auto-Discovery
+- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`).
+- **Docker Auto-Probe & WSL Support**: Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
+- **Self-Registration API**: `POST /api/v1/register` (with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens.
+- **File, Plugin Dir, and `mcp.json` Watchers**: Hot-reloads `cell.yaml`, watches drop-in manifests/binaries in plugin folders, and imports standard `{"mcpServers": {...}}` configs from Claude Desktop, Cursor, or VS Code.
+- **mDNS P2P Peering**: Pure-Go RFC 6762 `_cell-mcp._tcp.local.` announcer/browser. Uses `HMAC-SHA256` cluster proofs over multicast so raw bearer tokens are never broadcast, and enforces transitive `X-Cell-Hops` loop detection (`508 Loop Detected`).
 
-### 2. 트랜스포트 멀티플렉싱 & 내장 대시보드
-- 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. (구형 SSE 전용 MCP를 흡수해 Antigravity 같은 Streamable HTTP 전용 클라이언트에 연결하는 브릿지로도 쓸 수 있습니다.)
-- 브라우저에서 `http://127.0.0.1:8080/` 을 열면 별도 프론트엔드 빌드 없이 흡수된 서버 상태, 출처, Circuit Breaker 상태, 도구 검색, 라이브 호출 테스트, Zero-Copy 절감 토큰 카운터를 바로 볼 수 있습니다.
+### Transport Multiplexing & Web Dashboard
+- Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients.
+- Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, and zero-copy token savings.
 
-### 3. 컨텍스트 최적화 & 장애 격리
-- **적응형 라우팅 (`direct` / `auto` / `meta` / `semantic`)**: 도구 수가 임계치(기본 50개)를 넘으면 `auto` 모드가 자동으로 압축 모드로 전환합니다. `search_tools`, `execute_tool`은 상시 노출되어 새 MCP가 나중에 흡수돼도 클라이언트 재연결 없이 바로 검색·호출할 수 있습니다.
-- **Zero-Copy 연산자**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(`$prev` 체이닝), `cell__ref_list`를 기본 제공합니다.
-- **Organelle 감독자**: 하위 서버마다 독립 고루틴, 주기적 `Ping`, `CircuitBreaker`, 지수 백오프 재시작을 적용해 특정 서버 장애가 전체 세션으로 번지지 않도록 격리합니다.
+### Context Optimization & Fault Isolation
+- **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting.
+- **Zero-Copy Operators**: Built-in `cell__ref_inspect` (pagination/JSONPath/grep), `cell__ref_transform` (filter/sort/project/limit), `cell__ref_pipe` (`$prev` chaining), and `cell__ref_list`.
+- **Organelle Supervisors**: Each downstream server runs in its own goroutine with periodic `Ping` checks, a Circuit Breaker, and exponential-backoff restarts.
 
 ---
 
-## 디렉토리 구조
+## Project Layout
 
 ```text
 cell-mcp/
 ├── cmd/
-│   ├── cell-mcp/          # 메인 CLI 바이너리
-│   └── mock-mcp/          # 테스트 및 대용량 Zero-Copy 데모용 Mock MCP 서버
+│   ├── cell-mcp/          # Main CLI binary
+│   └── mock-mcp/          # Mock MCP server with heavy dataset tools for local testing
 ├── docs/
-│   └── architecture.html  # 인터랙티브 아키텍처 다이어그램
+│   └── architecture.html  # Interactive architecture diagram
 ├── configs/
-│   └── cell.example.yaml  # 전체 옵션 예시 설정 파일
+│   └── cell.example.yaml  # Sample configuration covering all options
 └── internal/
-    ├── cell/              # Cell 오케스트레이터, Organelle 감독자, 대사/Zero-Copy 브릿지
-    ├── config/            # YAML/JSON 파서, 환경변수 치환, 기본값/검증
-    ├── dataplane/         # Zero-Copy LRU+TTL 저장소, 프로파일러, 스키마 인식 역참조, 변환기
+    ├── cell/              # Cell orchestrator, Organelle supervisor, routing & data plane bridge
+    ├── config/            # YAML/JSON config loader, env expansion, validation
+    ├── dataplane/         # Zero-Copy LRU+TTL store, profiler, schema-aware resolver, transform/inspect
     ├── discovery/         # Static, FileWatch, PluginDir, MCPJSON, Docker, PortScan, Push, mDNS
-    ├── health/            # Circuit Breaker, 지수 백오프
-    ├── membrane/          # 상위/하위 트랜스포트, REST 제어 API, 내장 웹 UI
-    ├── mesh/              # RFC 6762 mDNS 코덱/브로드캐스터, HMAC 증명, 전이적 Hop 가드
-    ├── protocol/          # 네임스페이스 코덱 ({server}__{name}, cell://{server}/resource?uri=...)
-    └── registry/          # 도구/리소스/프롬프트 카탈로그, BM25+3-gram 시맨틱 라우터
+    ├── health/            # Circuit breaker and jittered exponential backoff
+    ├── membrane/          # Upstream/downstream transports, control plane REST API, embedded UI
+    ├── mesh/              # RFC 6762 mDNS wire codec/announcer, HMAC proofs, transitive hop guard
+    ├── protocol/          # Namespace codec ({server}__{name}, cell://{server}/resource?uri=...)
+    └── registry/          # Tool/resource/prompt catalog and BM25 + 3-gram semantic router
 ```
 
 ---
 
-## 빌드 및 실행
+## Build & Run
 
-Go 1.25 이상이 필요합니다.
+Requires Go 1.25+.
 
 ```bash
 go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
 ```
 
-### 무설정 자동 흡수 게이트웨이로 실행
+### Zero-Config Auto-Absorption Gateway
 
 ```bash
-# 로컬 + LAN + Docker 자동 흡수 + 웹 대시보드 (http://127.0.0.1:8080/)
+# Scan localhost + LAN + Docker and serve /mcp, /sse, and Web UI at http://127.0.0.1:8080/
 ./bin/cell-mcp -auto -addr 127.0.0.1:8080
 
-# Windows에서 WSL 내부 Docker까지 함께 스캔
+# On Windows, also scan native WSL2 Docker containers
 ./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu -addr 127.0.0.1:8080
 
-# 기존 mcp.json 임포트 포함
+# Import existing Claude/Cursor mcp.json configs
 ./bin/cell-mcp -auto -import-mcp-json "$HOME/.cursor/mcp.json"
 ```
 
-### 설정 파일 기반 실행
+### Config-Driven Mode
 
 ```bash
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport http -addr 127.0.0.1:8080
 
-# Claude Desktop / Cursor 등 stdio 클라이언트 연결용
+# Stdio mode for local MCP clients
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport stdio
 ```
 
-### 클라이언트 연결 (`mcp_config.json`)
+### Client Configuration (`mcp_config.json`)
 
 ```json
 {
@@ -168,9 +170,9 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 }
 ```
 
-### 로컬 데모 테스트
+### Quick Local Demo
 
-다른 터미널에서 `mock-mcp`를 기본 스캔 포트 중 하나(`18081`)로 띄우면 3초 안에 자동 흡수됩니다.
+Start a mock MCP server on one of the default scanned ports (`18081`) in another terminal; it is absorbed within ~3 seconds:
 
 ```bash
 ./bin/mock-mcp -name demo-alpha -transport http -addr 127.0.0.1:18081
@@ -178,7 +180,7 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 
 ---
 
-## 테스트
+## Tests
 
 ```bash
 go vet ./...
