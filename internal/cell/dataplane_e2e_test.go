@@ -1,8 +1,10 @@
 package cell_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -289,5 +291,132 @@ func TestCellZeroCopyPipeChaining(t *testing.T) {
 	// Sum of 10*(1+2+...+600) = 10 * 600 * 601 / 2 = 1,803,000
 	if summary.Count != 600 || summary.TotalRevenue != 1803000 {
 		t.Fatalf("unexpected pipe result: %+v", summary)
+	}
+}
+
+func TestCellZeroCopyImageContentAndSafePipePlaceholders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Synthetic 6KB image payload (> 1KB threshold).
+	rawImg := bytes.Repeat([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 768)
+	expectedB64 := base64.StdEncoding.EncodeToString(rawImg)
+
+	mediaSrv := mcp.NewServer(&mcp.Implementation{Name: "media", Version: "1.0"}, nil)
+	mediaSrv.AddTool(&mcp.Tool{
+		Name:        "capture_png",
+		Description: "Return a binary PNG ImageContent",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.ImageContent{
+				Data:     rawImg,
+				MIMEType: "image/png",
+			}},
+		}, nil
+	})
+
+	type echoIn struct {
+		Note     string `json:"note"`
+		ImageB64 string `json:"image_b64"`
+	}
+	mcp.AddTool(mediaSrv, &mcp.Tool{
+		Name:        "inspect_upload",
+		Description: "Verify base64 image and untouched note text",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in echoIn) (*mcp.CallToolResult, any, error) {
+		out, _ := json.Marshal(map[string]any{
+			"note":     in.Note,
+			"b64_ok":   in.ImageB64 == expectedB64,
+			"b64_size": len(in.ImageB64),
+		})
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(out)}},
+		}, nil, nil
+	})
+
+	httpMedia := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mediaSrv }, nil))
+	defer httpMedia.Close()
+
+	cfg := config.Default()
+	cfg.DataPlane.ThresholdBytes = 1024
+	cfg.Servers = []config.ServerConfig{
+		{Name: "media", Transport: config.TransportHTTP, URL: httpMedia.URL},
+	}
+
+	c, err := cell.New(cfg, cell.WithLogger(quietLogger()))
+	if err != nil {
+		t.Fatalf("cell.New: %v", err)
+	}
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("cell.Start: %v", err)
+	}
+	defer c.Shutdown()
+	c.WaitInitialSync(ctx, 5*time.Second)
+
+	serverT, clientT := mcp.NewInMemoryTransports()
+	serverSession, err := c.Server().Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer serverSession.Close()
+
+	upClient := mcp.NewClient(&mcp.Implementation{Name: "media-agent", Version: "1.0"}, nil)
+	clientSession, err := upClient.Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer clientSession.Close()
+
+	// 1. Direct call spills ImageContent into a compact binary handle card.
+	capRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "media__capture_png"})
+	if err != nil || capRes.IsError {
+		t.Fatalf("media__capture_png failed: res=%+v err=%v", capRes, err)
+	}
+	var card struct {
+		IsHandle bool   `json:"_cell_zero_copy_handle"`
+		Ref      string `json:"ref"`
+		Format   string `json:"format"`
+		MIMEType string `json:"mime_type"`
+	}
+	if err := json.Unmarshal([]byte(capRes.Content[0].(*mcp.TextContent).Text), &card); err != nil {
+		t.Fatalf("unmarshal binary card: %v", err)
+	}
+	if !card.IsHandle || card.Format != "binary" || card.MIMEType != "image/png" {
+		t.Fatalf("unexpected binary handle card: %+v", card)
+	}
+
+	// 2. Pipe test: exact "$prev" resolves to binary handle -> base64, while prose containing "$prev" is NOT corrupted!
+	pipeRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "cell__ref_pipe",
+		Arguments: map[string]any{
+			"steps": []map[string]any{
+				{"tool": "media__capture_png", "arguments": map[string]any{}},
+				{
+					"tool": "media__inspect_upload",
+					"arguments": map[string]any{
+						"note":      "literal $prev prose should remain unchanged",
+						"image_b64": "$prev",
+					},
+				},
+			},
+		},
+	})
+	if err != nil || pipeRes.IsError {
+		t.Fatalf("cell__ref_pipe failed: res=%+v err=%v", pipeRes, err)
+	}
+
+	var check struct {
+		Note    string `json:"note"`
+		B64OK   bool   `json:"b64_ok"`
+		B64Size int    `json:"b64_size"`
+	}
+	if err := json.Unmarshal([]byte(pipeRes.Content[0].(*mcp.TextContent).Text), &check); err != nil {
+		t.Fatalf("unmarshal check output: %v", err)
+	}
+	if !check.B64OK {
+		t.Fatalf("expected exact base64 image restoration, got size=%d want=%d", check.B64Size, len(expectedB64))
+	}
+	if check.Note != "literal $prev prose should remain unchanged" {
+		t.Fatalf("prose containing literal $prev was corrupted: %q", check.Note)
 	}
 }

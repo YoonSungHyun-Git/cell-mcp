@@ -1,7 +1,10 @@
 package dataplane_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +134,140 @@ func TestInspectAndTransformZeroTokenOperators(t *testing.T) {
 	}
 	if insRes.TotalItems != 1 || insRes.Returned != 1 {
 		t.Fatalf("unexpected grep inspect result: %+v", insRes)
+	}
+}
+
+func TestNestedSchemaAndCompositeResolve(t *testing.T) {
+	store := dataplane.NewStore(dataplane.StoreConfig{Enabled: true})
+	blob := store.Put("src__rows", []byte(`[{"id":1},{"id":2}]`), "application/json")
+
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"payload": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rows": map[string]any{
+						"anyOf": []any{
+							map[string]any{"type": "null"},
+							map[string]any{"type": "array"},
+						},
+					},
+					"raw_text": map[string]any{
+						"type": []any{"string", "null"},
+					},
+				},
+			},
+		},
+	}
+
+	rawArgs := json.RawMessage(`{"payload":{"rows":"` + blob.URI + `","raw_text":"` + blob.URI + `"}}`)
+	resolved, _, err := dataplane.ResolveArguments(store, rawArgs, schema)
+	if err != nil {
+		t.Fatalf("ResolveArguments nested: %v", err)
+	}
+
+	var out struct {
+		Payload struct {
+			Rows    []map[string]any `json:"rows"`
+			RawText string           `json:"raw_text"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(resolved, &out); err != nil {
+		t.Fatalf("unmarshal nested resolved args: %v (raw=%s)", err, string(resolved))
+	}
+	if len(out.Payload.Rows) != 2 || out.Payload.Rows[1]["id"].(float64) != 2 {
+		t.Fatalf("unexpected nested rows: %+v", out.Payload.Rows)
+	}
+	if out.Payload.RawText != `[{"id":1},{"id":2}]` {
+		t.Fatalf("unexpected nested raw_text: %q", out.Payload.RawText)
+	}
+}
+
+func TestBinaryPutAndBase64Resolve(t *testing.T) {
+	store := dataplane.NewStore(dataplane.StoreConfig{Enabled: true})
+	rawBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0xff}
+
+	blob, prof := store.PutBinary("cam__snap", rawBytes, "image/png")
+	if blob.Format != dataplane.FormatBinary || prof.Format != dataplane.FormatBinary {
+		t.Fatalf("expected binary format, got blob=%s prof=%s", blob.Format, prof.Format)
+	}
+
+	rawArgs := json.RawMessage(`{"image_b64":"` + blob.URI + `"}`)
+	resolved, _, err := dataplane.ResolveArguments(store, rawArgs, map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"image_b64": map[string]any{"type": "string"}},
+	})
+	if err != nil {
+		t.Fatalf("ResolveArguments binary: %v", err)
+	}
+
+	var out struct {
+		ImageB64 string `json:"image_b64"`
+	}
+	if err := json.Unmarshal(resolved, &out); err != nil {
+		t.Fatalf("unmarshal binary args: %v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(out.ImageB64)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	if !bytes.Equal(decoded, rawBytes) {
+		t.Fatalf("binary mismatch: got %x want %x", decoded, rawBytes)
+	}
+}
+
+func TestDiskSpillReadDeleteAndClose(t *testing.T) {
+	spillDir := t.TempDir()
+	store := dataplane.NewStore(dataplane.StoreConfig{
+		Enabled:        true,
+		ThresholdBytes: 64,
+		DiskSpillBytes: 128,
+		SpillDir:       spillDir,
+		DefaultTTL:     time.Minute,
+	})
+
+	payload := []byte(`[{"msg":"` + strings.Repeat("A", 300) + `"}]`)
+	blob1, _ := store.PutWithProfile("src__big1", payload, "application/json")
+	if !blob1.OnDisk || blob1.DiskPath == "" || len(blob1.Data) != 0 {
+		t.Fatalf("expected blob1 spilled to disk with empty RAM slice, got onDisk=%v path=%q ramLen=%d",
+			blob1.OnDisk, blob1.DiskPath, len(blob1.Data))
+	}
+	if _, err := os.Stat(blob1.DiskPath); err != nil {
+		t.Fatalf("expected spill file to exist on disk: %v", err)
+	}
+	if stats := store.Stats(); stats.DiskBlobs != 1 || stats.UsedBytes != 0 {
+		t.Fatalf("unexpected stats for disk blob: %+v", stats)
+	}
+
+	gotBytes, err := blob1.ReadBytes()
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("ReadBytes mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// ResolveArguments should seamlessly read from disk.
+	resolved, _, err := dataplane.ResolveArguments(store, json.RawMessage(`{"rows":"`+blob1.URI+`"}`), map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"rows": map[string]any{"type": "array"}},
+	})
+	if err != nil || !strings.Contains(string(resolved), strings.Repeat("A", 300)) {
+		t.Fatalf("ResolveArguments on disk blob failed: err=%v out=%s", err, string(resolved))
+	}
+
+	// Delete must remove the spill file from disk.
+	path1 := blob1.DiskPath
+	if !store.Delete(blob1.ID) {
+		t.Fatal("expected Delete(blob1) to return true")
+	}
+	if _, err := os.Stat(path1); !os.IsNotExist(err) {
+		t.Fatalf("expected spill file %q to be deleted, stat err=%v", path1, err)
+	}
+
+	// Close must clean up remaining disk blobs.
+	blob2, _ := store.PutWithProfile("src__big2", payload, "application/json")
+	path2 := blob2.DiskPath
+	store.Close()
+	if _, err := os.Stat(path2); !os.IsNotExist(err) {
+		t.Fatalf("expected Close() to remove spill file %q, stat err=%v", path2, err)
 	}
 }
