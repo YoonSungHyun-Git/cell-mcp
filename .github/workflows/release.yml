@@ -210,8 +210,21 @@ jobs:
             printf '\n' >> "$NOTES"
           fi
 
-          # 3. Full Changelog compare link.
+          # 3. Append GitHub auto-generated PR references, New Contributors, and Full Changelog.
           if [ -n "$PREV_TAG" ]; then
+            GH_NOTES="$(gh api -X POST "repos/${REPO}/releases/generate-notes" \
+              -f tag_name="$VERSION" \
+              -f previous_tag_name="$PREV_TAG" \
+              --jq '.body // ""' 2>/dev/null || true)"
+          else
+            GH_NOTES="$(gh api -X POST "repos/${REPO}/releases/generate-notes" \
+              -f tag_name="$VERSION" \
+              --jq '.body // ""' 2>/dev/null || true)"
+          fi
+
+          if [ -n "$(echo "$GH_NOTES" | tr -d '[:space:]')" ]; then
+            printf -- '---\n\n%s\n' "$GH_NOTES" >> "$NOTES"
+          elif [ -n "$PREV_TAG" ]; then
             printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV_TAG" "$VERSION" >> "$NOTES"
           else
             printf '**Full Changelog**: https://github.com/%s/commits/%s\n' "$REPO" "$VERSION" >> "$NOTES"
