@@ -1,14 +1,14 @@
 package membrane
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -59,11 +59,12 @@ func buildStdioTransport(cfg config.ServerConfig, logger *slog.Logger) mcp.Trans
 		cmd.Env = env
 	}
 
-	// Pipe downstream stderr into structured logs so stdout remains clean JSON-RPC
-	// when the parent Cell itself is running in stdio mode.
-	pr, pw := io.Pipe()
-	cmd.Stderr = pw
-	go streamStderrLogs(pr, cfg.Name, logger)
+	// Route downstream stderr directly through a line-buffered slog writer (no extra goroutine or pipe leak).
+	cmd.Stderr = &slogLineWriter{
+		serverName: cfg.Name,
+		logger:     logger,
+		maxLine:    64 * 1024,
+	}
 
 	return &mcp.CommandTransport{
 		Command:           cmd,
@@ -71,17 +72,48 @@ func buildStdioTransport(cfg config.ServerConfig, logger *slog.Logger) mcp.Trans
 	}
 }
 
-func streamStderrLogs(r io.ReadCloser, serverName string, logger *slog.Logger) {
-	defer r.Close()
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+type slogLineWriter struct {
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	serverName string
+	logger     *slog.Logger
+	maxLine    int
+}
+
+func (w *slogLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	total := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx < 0 {
+			remaining := w.maxLine - w.buf.Len()
+			if remaining > 0 {
+				if len(p) > remaining {
+					w.buf.Write(p[:remaining])
+				} else {
+					w.buf.Write(p)
+				}
+			}
+			break
 		}
-		logger.Debug("downstream stderr", "server", serverName, "line", line)
+		chunk := p[:idx]
+		remaining := w.maxLine - w.buf.Len()
+		if remaining > 0 {
+			if len(chunk) > remaining {
+				w.buf.Write(chunk[:remaining])
+			} else {
+				w.buf.Write(chunk)
+			}
+		}
+		if line := strings.TrimSpace(w.buf.String()); line != "" {
+			w.logger.Debug("downstream stderr", "server", w.serverName, "line", line)
+		}
+		w.buf.Reset()
+		p = p[idx+1:]
 	}
+	return total, nil
 }
 
 // buildHTTPClient returns an HTTP client configured with custom headers and the Cell mesh hop header.

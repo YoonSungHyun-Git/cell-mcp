@@ -4,8 +4,11 @@ import (
 	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,9 +25,10 @@ const (
 	FormatJSONObject Format = "json_object"
 	FormatCSV        Format = "csv"
 	FormatText       Format = "text"
+	FormatBinary     Format = "binary"
 )
 
-// Blob represents a raw payload stored in the Zero-Copy Data Plane.
+// Blob represents a raw payload stored in the Zero-Copy Data Plane (either in RAM or spilled to disk).
 type Blob struct {
 	ID         string    `json:"id"`
 	URI        string    `json:"uri"`
@@ -32,44 +36,64 @@ type Blob struct {
 	Format     Format    `json:"format"`
 	MIMEType   string    `json:"mime_type"`
 	SizeBytes  int       `json:"size_bytes"`
+	OnDisk     bool      `json:"on_disk,omitempty"`
 	SHA256     string    `json:"sha256"`
 	Summary    string    `json:"summary"`
 	CreatedAt  time.Time `json:"created_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	Accesses   int64     `json:"accesses"`
 	Data       []byte    `json:"-"`
+	DiskPath   string    `json:"-"`
+}
+
+// ReadBytes returns the raw payload bytes whether stored in RAM or spilled to a temp file.
+func (b *Blob) ReadBytes() ([]byte, error) {
+	if b == nil {
+		return nil, fmt.Errorf("nil blob")
+	}
+	if !b.OnDisk {
+		return b.Data, nil
+	}
+	return os.ReadFile(b.DiskPath)
 }
 
 // Stats provides live observability metrics for the Zero-Copy Data Plane.
 type Stats struct {
-	Enabled                 bool   `json:"enabled"`
-	ThresholdBytes          int    `json:"threshold_bytes"`
-	ActiveBlobs             int    `json:"active_blobs"`
-	UsedBytes               int64  `json:"used_bytes"`
-	MaxBytes                int64  `json:"max_bytes"`
-	TotalBlobsStored        uint64 `json:"total_blobs_stored"`
-	TotalBytesSpilled       uint64 `json:"total_bytes_spilled"`
-	TotalBytesResolved      uint64 `json:"total_bytes_resolved"`
-	TotalZeroCopyTransfers  uint64 `json:"total_zero_copy_transfers"`
-	EstimatedTokensSaved    uint64 `json:"estimated_tokens_saved"`
+	Enabled                bool   `json:"enabled"`
+	ThresholdBytes         int    `json:"threshold_bytes"`
+	ActiveBlobs            int    `json:"active_blobs"`
+	DiskBlobs              int    `json:"disk_blobs"`
+	UsedBytes              int64  `json:"used_bytes"`
+	MaxBytes               int64  `json:"max_bytes"`
+	TotalBlobsStored       uint64 `json:"total_blobs_stored"`
+	TotalBytesSpilled      uint64 `json:"total_bytes_spilled"`
+	TotalBytesResolved     uint64 `json:"total_bytes_resolved"`
+	TotalZeroCopyTransfers uint64 `json:"total_zero_copy_transfers"`
+	EstimatedTokensSaved   uint64 `json:"estimated_tokens_saved"`
 }
 
-// StoreConfig configures memory limits and retention for the Data Plane store.
+// StoreConfig configures memory limits, disk spill threshold, and retention for the Data Plane store.
 type StoreConfig struct {
 	Enabled        bool
 	ThresholdBytes int
 	MaxMemoryBytes int64
+	DiskSpillBytes int
+	SpillDir       string
 	DefaultTTL     time.Duration
 }
 
-// Store is a thread-safe, memory-bounded LRU + TTL store for Zero-Copy MCP data handles.
+// Store is a thread-safe, memory-bounded LRU + TTL store with automatic spill-to-disk
+// for very large payloads.
 type Store struct {
 	cfg StoreConfig
 
-	mu        sync.Mutex
-	items     map[string]*list.Element
-	lru       *list.List // front = most recently used
-	usedBytes int64
+	mu          sync.Mutex
+	items       map[string]*list.Element
+	lru         *list.List // front = most recently used
+	usedBytes   int64
+	diskBlobs   int
+	spillDir    string
+	ownsSpill   bool
 
 	totalStored    atomic.Uint64
 	totalSpilled   atomic.Uint64
@@ -86,13 +110,17 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.MaxMemoryBytes <= 0 {
 		cfg.MaxMemoryBytes = 256 << 20 // 256 MiB
 	}
+	if cfg.DiskSpillBytes <= 0 {
+		cfg.DiskSpillBytes = 10 << 20 // 10 MiB
+	}
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = 30 * time.Minute
 	}
 	return &Store{
-		cfg:   cfg,
-		items: make(map[string]*list.Element),
-		lru:   list.New(),
+		cfg:      cfg,
+		items:    make(map[string]*list.Element),
+		lru:      list.New(),
+		spillDir: cfg.SpillDir,
 	}
 }
 
@@ -102,14 +130,16 @@ func (s *Store) Enabled() bool { return s.cfg.Enabled }
 // ThresholdBytes returns the payload size threshold above which outputs spill to handles.
 func (s *Store) ThresholdBytes() int { return s.cfg.ThresholdBytes }
 
-// Put stores raw bytes, profiles their structure, enforces LRU memory budget, and returns the Blob.
+// Put stores raw text/JSON bytes, profiles their structure, enforces LRU memory budget, and returns the Blob.
 func (s *Store) Put(sourceTool string, raw []byte, mimeType string) *Blob {
-	copied := make([]byte, len(raw))
-	copy(copied, raw)
+	blob, _ := s.PutWithProfile(sourceTool, raw, mimeType)
+	return blob
+}
 
-	sum := sha256.Sum256(copied)
-	id := generateRefID()
-	prof := ProfilePayload(copied)
+// PutWithProfile stores raw bytes and returns both the stored Blob and its computed Profile
+// so callers do not have to parse/profile large payloads twice.
+func (s *Store) PutWithProfile(sourceTool string, raw []byte, mimeType string) (*Blob, Profile) {
+	prof := ProfilePayload(raw)
 	if mimeType == "" {
 		switch prof.Format {
 		case FormatJSONArray, FormatJSONObject:
@@ -120,33 +150,93 @@ func (s *Store) Put(sourceTool string, raw []byte, mimeType string) *Blob {
 			mimeType = "text/plain"
 		}
 	}
+	return s.storePayload(sourceTool, raw, mimeType, prof), prof
+}
 
+// PutBinary stores raw binary/image bytes (skipping JSON/CSV text profiling) and returns
+// both the Blob and a compact binary Profile.
+func (s *Store) PutBinary(sourceTool string, raw []byte, mimeType string) (*Blob, Profile) {
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	previewBytes := raw
+	if len(previewBytes) > 48 {
+		previewBytes = previewBytes[:48]
+	}
+	prof := Profile{
+		Format:  FormatBinary,
+		Count:   len(raw),
+		Summary: fmt.Sprintf("Binary payload (%s, %d bytes)", mimeType, len(raw)),
+		Preview: "base64:" + base64.StdEncoding.EncodeToString(previewBytes) + "...",
+	}
+	return s.storePayload(sourceTool, raw, mimeType, prof), prof
+}
+
+func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, prof Profile) *Blob {
+	sum := sha256.Sum256(raw)
+	id := generateRefID()
 	now := time.Now()
+
 	blob := &Blob{
 		ID:         id,
 		URI:        RefPrefix + id,
 		SourceTool: sourceTool,
 		Format:     prof.Format,
 		MIMEType:   mimeType,
-		SizeBytes:  len(copied),
+		SizeBytes:  len(raw),
 		SHA256:     hex.EncodeToString(sum[:]),
 		Summary:    prof.Summary,
 		CreatedAt:  now,
 		ExpiresAt:  now.Add(s.cfg.DefaultTTL),
-		Data:       copied,
 	}
 
 	s.mu.Lock()
 	s.evictExpiredLocked(now)
+
+	spilledToDisk := false
+	if s.cfg.DiskSpillBytes > 0 && len(raw) >= s.cfg.DiskSpillBytes {
+		if path, err := s.writeSpillFileLocked(id, raw); err == nil {
+			blob.OnDisk = true
+			blob.DiskPath = path
+			s.diskBlobs++
+			spilledToDisk = true
+		}
+	}
+	if !spilledToDisk {
+		copied := make([]byte, len(raw))
+		copy(copied, raw)
+		blob.Data = copied
+		s.usedBytes += int64(blob.SizeBytes)
+	}
+
 	elem := s.lru.PushFront(blob)
 	s.items[id] = elem
-	s.usedBytes += int64(blob.SizeBytes)
 	s.evictToBudgetLocked()
 	s.mu.Unlock()
 
 	s.totalStored.Add(1)
-	s.totalSpilled.Add(uint64(len(copied)))
+	s.totalSpilled.Add(uint64(len(raw)))
 	return blob
+}
+
+func (s *Store) writeSpillFileLocked(id string, raw []byte) (string, error) {
+	if s.spillDir == "" {
+		dir, err := os.MkdirTemp("", "cell-mcp-blobs-*")
+		if err != nil {
+			return "", err
+		}
+		s.spillDir = dir
+		s.ownsSpill = true
+	} else {
+		if err := os.MkdirAll(s.spillDir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	path := filepath.Join(s.spillDir, id+".blob")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // Get retrieves a non-expired Blob by ID (or full cell-ref:// URI) and updates LRU recency.
@@ -173,7 +263,7 @@ func (s *Store) Get(idOrURI string) (*Blob, bool) {
 	return blob, true
 }
 
-// Delete removes a blob immediately from the store.
+// Delete removes a blob immediately from the store (deleting its temp file if spilled to disk).
 func (s *Store) Delete(idOrURI string) bool {
 	id := StripRefPrefix(idOrURI)
 	s.mu.Lock()
@@ -184,6 +274,24 @@ func (s *Store) Delete(idOrURI string) bool {
 	}
 	s.removeElementLocked(elem)
 	return true
+}
+
+// Close removes all stored blobs and cleans up any temporary spill directory created by this Store.
+func (s *Store) Close() {
+	s.mu.Lock()
+	for e := s.lru.Front(); e != nil; {
+		next := e.Next()
+		s.removeElementLocked(e)
+		e = next
+	}
+	dir := s.spillDir
+	owns := s.ownsSpill
+	s.ownsSpill = false
+	s.mu.Unlock()
+
+	if owns && dir != "" {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 // List returns metadata snapshots (without raw Data) of all live blobs, newest first.
@@ -202,6 +310,7 @@ func (s *Store) List() []Blob {
 			Format:     b.Format,
 			MIMEType:   b.MIMEType,
 			SizeBytes:  b.SizeBytes,
+			OnDisk:     b.OnDisk,
 			SHA256:     b.SHA256,
 			Summary:    b.Summary,
 			CreatedAt:  b.CreatedAt,
@@ -216,7 +325,6 @@ func (s *Store) List() []Blob {
 func (s *Store) RecordSpillSavings(rawBytes, cardBytes int) {
 	if rawBytes > cardBytes {
 		savedBytes := rawBytes - cardBytes
-		// Conservative approximation: ~4 bytes per LLM token.
 		s.tokensSaved.Add(uint64(savedBytes / 4))
 	}
 }
@@ -236,12 +344,14 @@ func (s *Store) Stats() Stats {
 	s.evictExpiredLocked(time.Now())
 	active := s.lru.Len()
 	used := s.usedBytes
+	disk := s.diskBlobs
 	s.mu.Unlock()
 
 	return Stats{
 		Enabled:                s.cfg.Enabled,
 		ThresholdBytes:         s.cfg.ThresholdBytes,
 		ActiveBlobs:            active,
+		DiskBlobs:              disk,
 		UsedBytes:              used,
 		MaxBytes:               s.cfg.MaxMemoryBytes,
 		TotalBlobsStored:       s.totalStored.Load(),
@@ -276,9 +386,19 @@ func (s *Store) evictToBudgetLocked() {
 func (s *Store) removeElementLocked(e *list.Element) {
 	b := e.Value.(*Blob)
 	delete(s.items, b.ID)
-	s.usedBytes -= int64(b.SizeBytes)
-	if s.usedBytes < 0 {
-		s.usedBytes = 0
+	if b.OnDisk {
+		if b.DiskPath != "" {
+			_ = os.Remove(b.DiskPath)
+		}
+		s.diskBlobs--
+		if s.diskBlobs < 0 {
+			s.diskBlobs = 0
+		}
+	} else {
+		s.usedBytes -= int64(b.SizeBytes)
+		if s.usedBytes < 0 {
+			s.usedBytes = 0
+		}
 	}
 	s.lru.Remove(e)
 }

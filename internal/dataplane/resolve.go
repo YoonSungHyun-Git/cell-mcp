@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -16,8 +17,9 @@ var inlineRefRe = regexp.MustCompile(`\{\{(cell-ref://[a-zA-Z0-9._-]+(?:#[^}\s]+
 // the Zero-Copy Data Plane Store, and returns the materialized JSON arguments along with
 // total bytes transferred zero-copy.
 //
-// targetInputSchema is optionally consulted so handles targeting `array`/`object`/`number`/`boolean`
-// JSON Schema fields are injected as native JSON values rather than escaped strings.
+// targetInputSchema is traversed recursively alongside the argument tree so handles
+// targeting nested `array`/`object`/`number`/`boolean` fields (including `anyOf`/`oneOf`)
+// are injected as native JSON values rather than escaped strings.
 func ResolveArguments(store *Store, rawArgs json.RawMessage, targetInputSchema any) (json.RawMessage, int, error) {
 	if store == nil || len(rawArgs) == 0 || !bytes.Contains(rawArgs, []byte(RefPrefix)) {
 		return rawArgs, 0, nil
@@ -28,9 +30,9 @@ func ResolveArguments(store *Store, rawArgs json.RawMessage, targetInputSchema a
 		return rawArgs, 0, nil
 	}
 
-	propSchemas := extractSchemaProperties(targetInputSchema)
+	schemaRoot := parseSchemaNode(targetInputSchema)
 	resolvedBytes := 0
-	resolvedRoot, err := resolveNode(store, root, "", propSchemas, &resolvedBytes)
+	resolvedRoot, err := resolveNode(store, root, schemaRoot, &resolvedBytes)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -45,12 +47,13 @@ func ResolveArguments(store *Store, rawArgs json.RawMessage, targetInputSchema a
 	return out, resolvedBytes, nil
 }
 
-func resolveNode(store *Store, node any, propName string, propSchemas map[string]string, resolvedBytes *int) (any, error) {
+func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *int) (any, error) {
 	switch v := node.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, child := range v {
-			r, err := resolveNode(store, child, k, propSchemas, resolvedBytes)
+			childSchema := lookupPropertySchema(schema, k)
+			r, err := resolveNode(store, child, childSchema, resolvedBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -59,9 +62,10 @@ func resolveNode(store *Store, node any, propName string, propSchemas map[string
 		return out, nil
 
 	case []any:
+		itemSchema := lookupItemsSchema(schema)
 		out := make([]any, len(v))
 		for i, child := range v {
-			r, err := resolveNode(store, child, "", propSchemas, resolvedBytes)
+			r, err := resolveNode(store, child, itemSchema, resolvedBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -72,12 +76,15 @@ func resolveNode(store *Store, node any, propName string, propSchemas map[string
 	case string:
 		// Case 1: Exact handle reference ("cell-ref://<id>[#selector]")
 		if strings.HasPrefix(v, RefPrefix) && !strings.ContainsAny(v, " \t\n\r") {
-			data, err := ResolveHandleBytes(store, v)
+			data, format, err := resolveHandleWithFormat(store, v)
 			if err != nil {
 				return nil, err
 			}
 			*resolvedBytes += len(data)
-			expectedType := propSchemas[propName]
+			if format == FormatBinary {
+				return base64.StdEncoding.EncodeToString(data), nil
+			}
+			expectedType := inferSchemaType(schema)
 			return coerceResolvedValue(data, expectedType), nil
 		}
 
@@ -92,12 +99,15 @@ func resolveNode(store *Store, node any, propName string, propSchemas map[string
 				if len(sub) < 2 {
 					return match
 				}
-				data, err := ResolveHandleBytes(store, sub[1])
+				data, format, err := resolveHandleWithFormat(store, sub[1])
 				if err != nil {
 					resolveErr = err
 					return match
 				}
 				*resolvedBytes += len(data)
+				if format == FormatBinary {
+					return base64.StdEncoding.EncodeToString(data)
+				}
 				return string(data)
 			})
 			if resolveErr != nil {
@@ -115,15 +125,25 @@ func resolveNode(store *Store, node any, propName string, propSchemas map[string
 // ResolveHandleBytes fetches the payload for `cell-ref://<id>[#selector]` and applies
 // any optional fragment selector (`#$.path[0:10]`, `#lines:1-50`).
 func ResolveHandleBytes(store *Store, refURI string) ([]byte, error) {
+	data, _, err := resolveHandleWithFormat(store, refURI)
+	return data, err
+}
+
+func resolveHandleWithFormat(store *Store, refURI string) ([]byte, Format, error) {
 	id, selector, hasSelector := splitRefURI(refURI)
 	blob, ok := store.Get(id)
 	if !ok {
-		return nil, fmt.Errorf("zero-copy handle %q not found or expired", refURI)
+		return nil, "", fmt.Errorf("zero-copy handle %q not found or expired", refURI)
+	}
+	raw, err := blob.ReadBytes()
+	if err != nil {
+		return nil, "", fmt.Errorf("reading zero-copy handle %q: %w", refURI, err)
 	}
 	if !hasSelector || selector == "" {
-		return blob.Data, nil
+		return raw, blob.Format, nil
 	}
-	return ApplySelector(blob.Data, selector)
+	selected, err := ApplySelector(raw, selector)
+	return selected, blob.Format, err
 }
 
 func splitRefURI(refURI string) (id, selector string, hasSelector bool) {
@@ -289,8 +309,6 @@ func coerceResolvedValue(data []byte, expectedSchemaType string) any {
 	case "string":
 		return string(data)
 	default:
-		// If target schema is untyped/any, prefer native JSON for JSON arrays/objects so
-		// structured tools receive structured inputs, otherwise return string.
 		trimmed := bytes.TrimSpace(data)
 		if len(trimmed) > 0 && (trimmed[0] == '[' || trimmed[0] == '{') {
 			var parsed any
@@ -302,29 +320,86 @@ func coerceResolvedValue(data []byte, expectedSchemaType string) any {
 	return string(data)
 }
 
-func extractSchemaProperties(schema any) map[string]string {
-	out := make(map[string]string)
+func parseSchemaNode(schema any) map[string]any {
 	if schema == nil {
-		return out
+		return nil
+	}
+	if m, ok := schema.(map[string]any); ok {
+		return m
 	}
 	raw, err := json.Marshal(schema)
 	if err != nil {
-		return out
+		return nil
 	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return out
+		return nil
 	}
-	props, ok := root["properties"].(map[string]any)
-	if !ok {
-		return out
+	return root
+}
+
+func lookupPropertySchema(schema map[string]any, prop string) map[string]any {
+	if schema == nil {
+		return nil
 	}
-	for k, v := range props {
-		if pm, ok := v.(map[string]any); ok {
-			if t, ok := pm["type"].(string); ok {
-				out[k] = t
+	if props, ok := schema["properties"].(map[string]any); ok {
+		if sub, ok := props[prop].(map[string]any); ok {
+			return sub
+		}
+	}
+	if add, ok := schema["additionalProperties"].(map[string]any); ok {
+		return add
+	}
+	// Check anyOf / oneOf composite branches.
+	for _, key := range []string{"anyOf", "oneOf"} {
+		if branches, ok := schema[key].([]any); ok {
+			for _, b := range branches {
+				if bm, ok := b.(map[string]any); ok {
+					if found := lookupPropertySchema(bm, prop); found != nil {
+						return found
+					}
+				}
 			}
 		}
 	}
-	return out
+	return nil
+}
+
+func lookupItemsSchema(schema map[string]any) map[string]any {
+	if schema == nil {
+		return nil
+	}
+	if items, ok := schema["items"].(map[string]any); ok {
+		return items
+	}
+	return nil
+}
+
+func inferSchemaType(schema map[string]any) string {
+	if schema == nil {
+		return ""
+	}
+	if t, ok := schema["type"].(string); ok && t != "" {
+		return t
+	}
+	// Support JSON Schema type arrays like ["array", "null"].
+	if arr, ok := schema["type"].([]any); ok {
+		for _, item := range arr {
+			if s, ok := item.(string); ok && s != "" && s != "null" {
+				return s
+			}
+		}
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		if branches, ok := schema[key].([]any); ok {
+			for _, b := range branches {
+				if bm, ok := b.(map[string]any); ok {
+					if t := inferSchemaType(bm); t != "" && t != "null" {
+						return t
+					}
+				}
+			}
+		}
+	}
+	return ""
 }

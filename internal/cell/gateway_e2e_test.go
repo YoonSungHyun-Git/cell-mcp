@@ -147,4 +147,86 @@ func TestGatewayControlPlaneDualProtocolRegisterDashboardAndToolCall(t *testing.
 	}
 
 	waitForTool(t, ctx, streamSess, "billing__echo", false)
+
+	// 6. Security check: POST /api/v1/register must reject stdio subprocess registration (RCE prevention).
+	stdioBody := `{"name":"evil","transport":"stdio","command":"cmd.exe","args":["/c","echo hi"]}`
+	stdioResp, err := http.Post(httpGW.URL+"/api/v1/register", "application/json", strings.NewReader(stdioBody))
+	if err != nil {
+		t.Fatalf("POST stdio register: %v", err)
+	}
+	_ = stdioResp.Body.Close()
+	if stdioResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting stdio via register API, got %d", stdioResp.StatusCode)
+	}
+
+	// 7. Deduplication check: attaching the same remote URL under two different names keeps only 1 organelle.
+	if err := gw.AttachServer(config.ServerConfig{Name: "dup-one", Transport: config.TransportHTTP, URL: httpBilling.URL}); err != nil {
+		t.Fatalf("AttachServer dup-one: %v", err)
+	}
+	if err := gw.AttachServer(config.ServerConfig{Name: "dup-two", Transport: config.TransportHTTP, URL: httpBilling.URL + "/"}); err != nil {
+		t.Fatalf("AttachServer dup-two: %v", err)
+	}
+	if len(gw.Status().Organelles) != 1 {
+		t.Fatalf("expected duplicate URL to be deduplicated to 1 organelle, got %d: %+v", len(gw.Status().Organelles), gw.Status().Organelles)
+	}
+}
+
+func TestGatewayBearerAuthEnforced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.Cell.Name = "auth-gateway"
+	cfg.Upstream.Transport = config.TransportHTTP
+	cfg.Upstream.AuthToken = "secret-token-123"
+	cfg.ApplyDefaults()
+
+	gw, err := cell.New(cfg, cell.WithLogger(quietLogger()))
+	if err != nil {
+		t.Fatalf("cell.New: %v", err)
+	}
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("gw.Start: %v", err)
+	}
+	defer gw.Shutdown()
+
+	handler, err := membrane.BuildUpstreamHTTPHandler(gw.UpstreamOptions(ctx))
+	if err != nil {
+		t.Fatalf("BuildUpstreamHTTPHandler: %v", err)
+	}
+	httpGW := httptest.NewServer(handler)
+	defer httpGW.Close()
+
+	// Unauthenticated /status must return 401.
+	resp, err := http.Get(httpGW.URL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status without token: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// Authenticated /status with Bearer token must return 200.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, httpGW.URL+"/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	authResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /status with token: %v", err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer token, got %d", authResp.StatusCode)
+	}
+
+	// Dashboard HTML (/) should remain accessible so the UI can prompt for the token.
+	uiResp, err := http.Get(httpGW.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "authBar") {
+		t.Fatalf("expected dashboard with authBar on /, got status=%d", uiResp.StatusCode)
+	}
 }

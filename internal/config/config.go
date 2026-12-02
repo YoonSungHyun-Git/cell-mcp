@@ -42,17 +42,27 @@ type CellConfig struct {
 	Upstream  UpstreamConfig     `yaml:"upstream" json:"upstream"`
 	Health    HealthConfig       `yaml:"health" json:"health"`
 	Routing   RoutingConfig      `yaml:"routing" json:"routing"`
+	Policy    PolicyConfig       `yaml:"policy" json:"policy"`
 	DataPlane DataPlaneConfig    `yaml:"dataplane" json:"dataplane"`
 	Discovery DiscoveryConfig    `yaml:"discovery" json:"discovery"`
 	Mesh      MeshConfig         `yaml:"mesh" json:"mesh"`
 	Servers   []ServerConfig     `yaml:"servers" json:"servers"`
 }
 
+// PolicyConfig controls tool-level access control (glob allow/deny lists and read-only mode).
+type PolicyConfig struct {
+	Allow    []string `yaml:"allow,omitempty" json:"allow,omitempty"`         // Optional allowlist globs (empty = allow all except deny)
+	Deny     []string `yaml:"deny,omitempty" json:"deny,omitempty"`           // Denylist globs (always takes precedence over allow, e.g. "*__delete_*")
+	ReadOnly bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"` // Restrict execution to tools explicitly annotated with readOnlyHint=true
+}
+
 // DataPlaneConfig configures the Zero-Copy MCP Data Plane (handle-based direct tool-to-tool IPC).
 type DataPlaneConfig struct {
-	Enabled        *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`               // Defaults to true
+	Enabled        *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`                 // Defaults to true
 	ThresholdBytes int           `yaml:"threshold_bytes,omitempty" json:"threshold_bytes,omitempty"` // Outputs >= threshold spill to cell-ref:// handles (default 4096)
 	MaxMemoryMB    int           `yaml:"max_memory_mb,omitempty" json:"max_memory_mb,omitempty"`     // LRU memory budget in MiB (default 256)
+	DiskSpillMB    int           `yaml:"disk_spill_mb,omitempty" json:"disk_spill_mb,omitempty"`     // Single blobs >= DiskSpillMB spill to temp files instead of RAM (default 10)
+	SpillDir       string        `yaml:"spill_dir,omitempty" json:"spill_dir,omitempty"`             // Optional directory for disk-spilled blobs
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
 }
 
@@ -418,6 +428,9 @@ func (c *CellConfig) ApplyDefaults() {
 	if c.DataPlane.MaxMemoryMB <= 0 {
 		c.DataPlane.MaxMemoryMB = 256
 	}
+	if c.DataPlane.DiskSpillMB <= 0 {
+		c.DataPlane.DiskSpillMB = 10
+	}
 	if c.DataPlane.TTL <= 0 {
 		c.DataPlane.TTL = 30 * time.Minute
 	}
@@ -478,14 +491,14 @@ func (c *CellConfig) ApplyDefaults() {
 }
 
 // EnableAutoGateway configures a zero-config network auto-absorption MCP gateway:
-// dual Streamable HTTP + SSE upstream, adaptive tool routing, Docker auto-probe,
-// localhost + LAN subnet MCP scanning, and LAN mDNS peering.
+// dual Streamable HTTP + SSE upstream (safely bound to 127.0.0.1:8080 by default),
+// adaptive tool routing, Docker auto-probe, localhost + LAN subnet MCP scanning, and mDNS.
 func (c *CellConfig) EnableAutoGateway() {
 	if c.Upstream.Transport == "" || c.Upstream.Transport == TransportStdio {
 		c.Upstream.Transport = TransportHTTP
 	}
-	if c.Upstream.Address == "" || c.Upstream.Address == "127.0.0.1:8080" {
-		c.Upstream.Address = "0.0.0.0:8080"
+	if c.Upstream.Address == "" {
+		c.Upstream.Address = "127.0.0.1:8080"
 	}
 	if c.Routing.Mode == "" || c.Routing.Mode == RoutingModeDirect {
 		c.Routing.Mode = RoutingModeAuto

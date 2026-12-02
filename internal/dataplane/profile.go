@@ -54,6 +54,7 @@ func BuildHandleCard(blob *Blob, prof Profile) string {
 		"ref":                    blob.URI,
 		"source_tool":            blob.SourceTool,
 		"format":                 blob.Format,
+		"mime_type":              blob.MIMEType,
 		"size_bytes":             blob.SizeBytes,
 		"sha256_prefix":          blob.SHA256[:12],
 		"summary":                prof.Summary,
@@ -63,6 +64,9 @@ func BuildHandleCard(blob *Blob, prof Profile) string {
 				"or use selectors (%s#$.field / %s#lines:1-50), cell__ref_inspect, cell__ref_transform, or cell__ref_pipe.",
 			blob.URI, blob.URI, blob.URI,
 		),
+	}
+	if blob.OnDisk {
+		cardObj["storage"] = "disk"
 	}
 	if len(prof.Columns) > 0 {
 		cardObj["fields"] = prof.Columns

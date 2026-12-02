@@ -43,15 +43,20 @@ func (p *PushProvider) Start(ctx context.Context) (<-chan Event, error) {
 	return p.out, nil
 }
 
-// Register adds or refreshes a dynamically registered MCP server.
+// Register adds or refreshes a dynamically registered remote MCP server.
+// Only remote http/sse transports are permitted over the network registration API
+// to prevent arbitrary local command execution (RCE) via stdio.
 // If ttl > 0, the server is automatically evicted unless refreshed before expiration.
 func (p *PushProvider) Register(srv config.ServerConfig, ttl time.Duration) error {
 	if srv.Transport == "" {
 		if srv.URL != "" {
 			srv.Transport = config.TransportHTTP
 		} else {
-			srv.Transport = config.TransportStdio
+			return fmt.Errorf("register API requires a remote http/sse url (stdio subprocesses are not allowed over HTTP API)")
 		}
+	}
+	if srv.Transport == config.TransportStdio {
+		return fmt.Errorf("register API does not allow stdio transport; configure local stdio servers via config file or plugin directory")
 	}
 	if err := config.ValidateServerConfig(srv); err != nil {
 		return err

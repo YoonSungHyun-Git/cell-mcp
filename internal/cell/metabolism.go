@@ -36,9 +36,14 @@ func (c *Cell) reconcileExposedTools() {
 	c.exposureMu.Lock()
 	defer c.exposureMu.Unlock()
 
-	all := c.reg.AllTools()
-	byName := make(map[string]registry.ToolEntry, len(all))
-	for _, e := range all {
+	rawAll := c.reg.AllTools()
+	all := make([]registry.ToolEntry, 0, len(rawAll))
+	byName := make(map[string]registry.ToolEntry, len(rawAll))
+	for _, e := range rawAll {
+		if !c.policy.Allowed(e.QualifiedName, e.Tool) {
+			continue
+		}
+		all = append(all, e)
 		byName[e.QualifiedName] = e
 	}
 
@@ -274,6 +279,9 @@ func (c *Cell) handleSearchTools(ctx context.Context, req *mcp.CallToolRequest) 
 	boundNames := make([]string, 0, len(ranked))
 
 	for _, item := range ranked {
+		if !c.policy.Allowed(item.Entry.QualifiedName, item.Entry.Tool) {
+			continue
+		}
 		m := searchToolMatch{
 			Name:         item.Entry.QualifiedName,
 			Server:       item.Entry.ServerName,
@@ -374,6 +382,9 @@ func (c *Cell) handleBindTools(ctx context.Context, req *mcp.CallToolRequest) (*
 	}
 	summaries := make([]boundSummary, 0, len(ranked))
 	for _, r := range ranked {
+		if !c.policy.Allowed(r.Entry.QualifiedName, r.Entry.Tool) {
+			continue
+		}
 		bound = append(bound, r.Entry.QualifiedName)
 		summaries = append(summaries, boundSummary{Name: r.Entry.QualifiedName, Score: r.Score})
 	}
