@@ -15,7 +15,7 @@ import (
 	"github.com/cell-mcp/cell-mcp/internal/config"
 )
 
-const version = "1.2.0-zerocopy"
+var version = "1.2.0-zerocopy"
 
 func main() {
 	var (

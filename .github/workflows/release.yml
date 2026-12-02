@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Explicit version tag to release (e.g. v1.3.0). Leave empty to auto-bump."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip release]') && !contains(github.event.head_commit.message, '[skip ci]')"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run verification tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Determine release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          CREATE_TAG="true"
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            VERSION="$REF_NAME"
+            CREATE_TAG="false"
+          else
+            LATEST_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+            if [ -z "$LATEST_TAG" ]; then
+              MAJOR=1
+              MINOR=2
+              PATCH=0
+            else
+              CLEAN="${LATEST_TAG#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN%%-*}"
+            fi
+
+            COMMIT_MSG="$(git log -1 --pretty=%B)"
+            if echo "$COMMIT_MSG" | grep -Eqi '(BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:)'; then
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+            elif echo "$COMMIT_MSG" | grep -Eqi '(^feat(\(|:)|from [^ ]+/feat/|from [^ ]+/feature/)'; then
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+
+            VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+            while git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; do
+              PATCH=$((PATCH + 1))
+              VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+            done
+          fi
+
+          echo "Resolved release version: ${VERSION} (create_tag=${CREATE_TAG})"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "create_tag=${CREATE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-compile release archives
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+            "windows/arm64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+
+            echo "Building ${VERSION} for ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "${STAGE}/cell-mcp${EXT}" ./cmd/cell-mcp
+
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "-s -w" \
+              -o "${STAGE}/mock-mcp${EXT}" ./cmd/mock-mcp
+
+            cp README.md "${STAGE}/"
+            [ -f README.ko.md ] && cp README.ko.md "${STAGE}/"
+            [ -f LICENSE ] && cp LICENSE "${STAGE}/"
+
+            ARCHIVE_BASE="cell-mcp_${VERSION}_${GOOS}_${GOARCH}"
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$STAGE" && zip -q -r "../${ARCHIVE_BASE}.zip" .)
+            else
+              tar -C "$STAGE" -czf "dist/${ARCHIVE_BASE}.tar.gz" .
+            fi
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum cell-mcp_* > checksums.txt)
+          ls -lh dist
+
+      - name: Create and push tag
+        if: steps.ver.outputs.create_tag == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "$VERSION"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION" dist/cell-mcp_* dist/checksums.txt \
+            --title "cell-mcp ${VERSION}" \
+            --generate-notes
