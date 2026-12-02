@@ -110,6 +110,14 @@ const dashboardHTML = `<!DOCTYPE html>
       </div>
     </div>
   </section>
+
+  <section class="card" style="margin-top:16px;">
+    <h2>Tool Call Metrics &amp; Recent Errors <span id="stMetricsSummary" class="muted">0 calls · 0 errors</span></h2>
+    <table>
+      <thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Avg / Max Latency</th><th>Last Error</th></tr></thead>
+      <tbody id="metricsBody"><tr><td colspan="5" class="muted">No tool invocations recorded yet.</td></tr></tbody>
+    </table>
+  </section>
 </main>
 <script>
   const origin = window.location.origin;
@@ -184,6 +192,25 @@ const dashboardHTML = `<!DOCTYPE html>
           '<td><button class="danger" onclick="removeServer(\'' + esc(o.name) + '\')">Detach</button></td>' +
           '</tr>'
         ).join('');
+      }
+
+      if (s.metrics) {
+        document.getElementById('stMetricsSummary').textContent = (s.metrics.total_calls || 0) + ' calls · ' + (s.metrics.total_errors || 0) + ' errors';
+        const mBody = document.getElementById('metricsBody');
+        const mTools = s.metrics.tools || [];
+        if (mTools.length === 0) {
+          mBody.innerHTML = '<tr><td colspan="5" class="muted">No tool invocations recorded yet.</td></tr>';
+        } else {
+          mBody.innerHTML = mTools.slice(0, 25).map(m =>
+            '<tr>' +
+            '<td><code>' + esc(m.tool) + '</code></td>' +
+            '<td>' + m.calls + '</td>' +
+            '<td style="color:' + (m.errors > 0 ? 'var(--err)' : 'var(--ok)') + '">' + m.errors + '</td>' +
+            '<td>' + Number(m.avg_latency_ms || 0).toFixed(2) + 'ms / ' + (m.max_latency_ms || 0) + 'ms</td>' +
+            '<td class="muted">' + esc(m.last_error || '-') + '</td>' +
+            '</tr>'
+          ).join('');
+        }
       }
     } catch (e) {}
   }
