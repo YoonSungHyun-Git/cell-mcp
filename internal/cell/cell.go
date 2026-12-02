@@ -198,7 +198,7 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		builtinProviders = append(builtinProviders, discovery.NewMCPJSONProvider(cfg.Discovery.ImportMCPJSON, c.logger))
 	}
 	if cfg.Discovery.Docker.Enabled {
-		builtinProviders = append(builtinProviders, discovery.NewDockerProvider(cfg.Discovery.Docker, nil, c.logger))
+		builtinProviders = append(builtinProviders, discovery.NewDockerProvider(cfg.Discovery.Docker, nil, c.logger).SetSelfCellID(cfg.Cell.ID))
 	}
 	if cfg.Discovery.PortScan.Enabled && (len(cfg.Discovery.PortScan.Ports) > 0 || cfg.Discovery.PortScan.AutoLAN) {
 		builtinProviders = append(builtinProviders, discovery.NewPortScanProvider(
@@ -524,6 +524,24 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 		c.mu.Lock()
 	}
 
+	// Deduplicate remote URLs across multiple discovery providers (e.g. Docker + PortScan)
+	// so the same network MCP server is not connected twice under different names.
+	if srvCfg.URL != "" {
+		normURL := normalizeEndpointURL(srvCfg.URL)
+		for otherName, other := range c.organelles {
+			if otherName != srvCfg.Name && other.cfg.URL != "" && normalizeEndpointURL(other.cfg.URL) == normURL {
+				c.logger.Debug("skipping duplicate remote endpoint already owned by another organelle",
+					"server", srvCfg.Name,
+					"existing", otherName,
+					"source", source,
+					"url", srvCfg.URL,
+				)
+				c.mu.Unlock()
+				return nil
+			}
+		}
+	}
+
 	org := newOrganelle(
 		srvCfg,
 		source,
@@ -794,4 +812,11 @@ func toolErrorResult(err error) *mcp.CallToolResult {
 	var res mcp.CallToolResult
 	res.SetError(err)
 	return &res
+}
+
+func normalizeEndpointURL(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimRight(s, "/")
+	s = strings.ReplaceAll(s, "://localhost:", "://127.0.0.1:")
+	return s
 }

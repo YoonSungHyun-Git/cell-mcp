@@ -54,9 +54,17 @@ type ContainerLister interface {
 //   - cell.mcp.auth_token=<token>    (sets Authorization: Bearer <token>)
 //   - cell.mcp.is_peer=true          (marks container as a recursive Peer Cell)
 type DockerProvider struct {
-	cfg    config.DockerScanConfig
-	lister ContainerLister
-	logger *slog.Logger
+	cfg        config.DockerScanConfig
+	lister     ContainerLister
+	selfCellID string
+	logger     *slog.Logger
+}
+
+// SetSelfCellID configures the local Cell ID so auto-probing never attaches to itself
+// when cell-mcp itself runs inside a Docker container.
+func (p *DockerProvider) SetSelfCellID(id string) *DockerProvider {
+	p.selfCellID = id
+	return p
 }
 
 // NewDockerProvider constructs a Docker label auto-discovery provider.
@@ -258,7 +266,7 @@ func (p *DockerProvider) autoProbeContainer(ctx context.Context, ctr DockerConta
 			host = pm.IP
 		}
 
-		res, ok := ProbeEndpoint(ctx, nil, host, pm.PublicPort, []string{"/mcp", "/sse"}, "", 1200*time.Millisecond)
+		res, ok := ProbeEndpoint(ctx, nil, host, pm.PublicPort, []string{"/mcp", "/sse"}, p.selfCellID, 1200*time.Millisecond)
 		if !ok {
 			continue
 		}

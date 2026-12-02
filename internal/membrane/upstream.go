@@ -283,6 +283,11 @@ func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
 			"addr", ln.Addr().String(),
 			"endpoint", opts.Config.Endpoint,
 		)
+		if opts.Config.AuthToken == "" && isNonLoopbackAddr(ln.Addr().String()) {
+			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token; set upstream.auth_token or -mesh-token for network deployments",
+				"addr", ln.Addr().String(),
+			)
+		}
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -320,6 +325,18 @@ func withBearerAuth(token string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isNonLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && !ip.IsLoopback()
 }
 
 func checkBearer(r *http.Request, expected string) bool {

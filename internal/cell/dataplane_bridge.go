@@ -42,8 +42,7 @@ func (c *Cell) maybeSpillToolResult(qualifiedToolName string, res *mcp.CallToolR
 		}
 
 		raw := []byte(tc.Text)
-		blob := c.dataPlane.Put(qualifiedToolName, raw, "")
-		prof := dataplane.ProfilePayload(raw)
+		blob, prof := c.dataPlane.PutWithProfile(qualifiedToolName, raw, "")
 		card := dataplane.BuildHandleCard(blob, prof)
 		c.dataPlane.RecordSpillSavings(len(raw), len(card))
 
@@ -133,8 +132,7 @@ func (c *Cell) registerDataPlaneTools() {
 			if err != nil {
 				return toolErrorResult(err), nil
 			}
-			newBlob := c.dataPlane.Put("cell__ref_transform", trRes.Data, "application/json")
-			prof := dataplane.ProfilePayload(trRes.Data)
+			newBlob, prof := c.dataPlane.PutWithProfile("cell__ref_transform", trRes.Data, "application/json")
 			payload := map[string]any{
 				"ref":          newBlob.URI,
 				"input_count":  trRes.InputCount,
