@@ -42,10 +42,18 @@ type CellConfig struct {
 	Upstream  UpstreamConfig     `yaml:"upstream" json:"upstream"`
 	Health    HealthConfig       `yaml:"health" json:"health"`
 	Routing   RoutingConfig      `yaml:"routing" json:"routing"`
+	Policy    PolicyConfig       `yaml:"policy" json:"policy"`
 	DataPlane DataPlaneConfig    `yaml:"dataplane" json:"dataplane"`
 	Discovery DiscoveryConfig    `yaml:"discovery" json:"discovery"`
 	Mesh      MeshConfig         `yaml:"mesh" json:"mesh"`
 	Servers   []ServerConfig     `yaml:"servers" json:"servers"`
+}
+
+// PolicyConfig controls tool-level access control (glob allow/deny lists and read-only mode).
+type PolicyConfig struct {
+	Allow    []string `yaml:"allow,omitempty" json:"allow,omitempty"`         // Optional allowlist globs (empty = allow all except deny)
+	Deny     []string `yaml:"deny,omitempty" json:"deny,omitempty"`           // Denylist globs (always takes precedence over allow, e.g. "*__delete_*")
+	ReadOnly bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"` // Restrict execution to tools explicitly annotated with readOnlyHint=true
 }
 
 // DataPlaneConfig configures the Zero-Copy MCP Data Plane (handle-based direct tool-to-tool IPC).

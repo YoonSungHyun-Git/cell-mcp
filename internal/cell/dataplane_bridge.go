@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -263,19 +264,44 @@ func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mc
 }
 
 func (c *Cell) callDownstreamRaw(ctx context.Context, qualifiedName string, rawArgs json.RawMessage) (*mcp.CallToolResult, error) {
+	start := time.Now()
+
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
-		return nil, fmt.Errorf("tool %q is currently unavailable", qualifiedName)
+		err := fmt.Errorf("tool %q is currently unavailable", qualifiedName)
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return nil, err
+	}
+	if err := c.policy.Check(qualifiedName, entry.Tool); err != nil {
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return nil, err
 	}
 	org := c.getOrganelle(entry.ServerName)
 	if org == nil {
-		return nil, fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)
+		err := fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return nil, err
 	}
 	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
 	if err != nil {
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return nil, err
 	}
-	return org.CallTool(ctx, entry.OriginalName, resolvedArgs)
+	res, err := org.CallTool(ctx, entry.OriginalName, resolvedArgs)
+	if err != nil {
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return nil, err
+	}
+	if res != nil && res.IsError {
+		errText := strings.TrimSpace(extractPrimaryText(res))
+		if errText == "" {
+			errText = "downstream tool returned error"
+		}
+		c.metrics.Record(qualifiedName, time.Since(start), errText)
+	} else {
+		c.metrics.Record(qualifiedName, time.Since(start), "")
+	}
+	return res, nil
 }
 
 func substitutePipePlaceholders(rawArgs json.RawMessage, stepRefs []string) json.RawMessage {

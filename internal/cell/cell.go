@@ -44,6 +44,7 @@ type StatusSnapshot struct {
 	TotalResources       int                `json:"total_resources"`
 	TotalPrompts         int                `json:"total_prompts"`
 	DataPlane            dataplane.Stats    `json:"dataplane"`
+	Metrics              MetricsSnapshot    `json:"metrics"`
 	Mesh                 MeshStatus         `json:"mesh"`
 	Organelles           []OrganelleStatus  `json:"organelles"`
 }
@@ -100,6 +101,8 @@ type Cell struct {
 	server           *mcp.Server
 	reg              *registry.Registry
 	dataPlane        *dataplane.Store
+	metrics          *toolMetrics
+	policy           *toolPolicy
 	embedder         registry.Embedder
 	transportFactory TransportFactory
 	mdnsBus          *mesh.MemoryBus
@@ -140,6 +143,8 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		transportFactory: membrane.BuildDownstreamTransport,
 		organelles:       make(map[string]*Organelle),
 		exposedTools:     make(map[string]*mcp.Tool),
+		metrics:          newToolMetrics(),
+		policy:           newToolPolicy(cfg.Policy),
 		startedAt:        time.Now(),
 	}
 	for _, opt := range opts {
@@ -415,6 +420,9 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 	}
 	out := make([]item, 0, len(ranked))
 	for _, r := range ranked {
+		if !c.policy.Allowed(r.Entry.QualifiedName, r.Entry.Tool) {
+			continue
+		}
 		out = append(out, item{
 			Name:        r.Entry.QualifiedName,
 			Server:      r.Entry.ServerName,
@@ -630,6 +638,7 @@ func (c *Cell) Status() StatusSnapshot {
 		TotalResources:       resources,
 		TotalPrompts:         prompts,
 		DataPlane:            c.dataPlane.Stats(),
+		Metrics:              c.metrics.Snapshot(),
 		Mesh: MeshStatus{
 			Enabled:     c.cfg.Mesh.Enabled,
 			Cluster:     c.cfg.Mesh.Cluster,
@@ -705,13 +714,23 @@ func (c *Cell) onOrganelleDisconnect(serverName string) {
 }
 
 func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	start := time.Now()
+
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
-		return toolErrorResult(fmt.Errorf("tool %q is currently unavailable", qualifiedName)), nil
+		err := fmt.Errorf("tool %q is currently unavailable", qualifiedName)
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return toolErrorResult(err), nil
+	}
+	if err := c.policy.Check(qualifiedName, entry.Tool); err != nil {
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return toolErrorResult(err), nil
 	}
 	org := c.getOrganelle(entry.ServerName)
 	if org == nil {
-		return toolErrorResult(fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)), nil
+		err := fmt.Errorf("downstream server %q is no longer attached", entry.ServerName)
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		return toolErrorResult(err), nil
 	}
 
 	var rawArgs json.RawMessage
@@ -722,6 +741,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	// Zero-Copy Data Plane: dereference any `cell-ref://` handles directly before calling downstream.
 	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
 	if err != nil {
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return toolErrorResult(err), nil
 	}
 
@@ -729,7 +749,17 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	if err != nil {
 		// Return an MCP tool-level error so a single failing downstream server never breaks
 		// the upstream client's JSON-RPC session.
+		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return toolErrorResult(err), nil
+	}
+	if res != nil && res.IsError {
+		errText := strings.TrimSpace(extractPrimaryText(res))
+		if errText == "" {
+			errText = "downstream tool returned error"
+		}
+		c.metrics.Record(qualifiedName, time.Since(start), errText)
+	} else {
+		c.metrics.Record(qualifiedName, time.Since(start), "")
 	}
 
 	// Zero-Copy Data Plane: spill bulky outputs (>= threshold) into compact Handle Cards.

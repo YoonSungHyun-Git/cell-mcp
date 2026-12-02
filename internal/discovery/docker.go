@@ -41,6 +41,12 @@ type ContainerLister interface {
 	ListRunning(ctx context.Context) ([]DockerContainer, error)
 }
 
+// ContainerEventWatcher is optionally implemented by ContainerLister backends
+// (such as DockerHTTPLister) to push real-time Docker container lifecycle events.
+type ContainerEventWatcher interface {
+	WatchEvents(ctx context.Context, onEvent func()) error
+}
+
 // DockerProvider scans running Docker containers carrying `{prefix}.enable=true` labels
 // and automatically attaches/detaches their MCP HTTP/SSE endpoints.
 //
@@ -106,6 +112,11 @@ func (p *DockerProvider) loop(ctx context.Context, out chan<- Event) {
 	state := make(map[string]config.ServerConfig)
 	p.scanOnce(ctx, &state, out)
 
+	triggerCh := make(chan struct{}, 1)
+	if watcher, ok := p.lister.(ContainerEventWatcher); ok {
+		go p.watchEventsLoop(ctx, watcher, triggerCh)
+	}
+
 	ticker := time.NewTicker(p.cfg.ScanInterval)
 	defer ticker.Stop()
 
@@ -113,8 +124,40 @@ func (p *DockerProvider) loop(ctx context.Context, out chan<- Event) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-triggerCh:
+			p.scanOnce(ctx, &state, out)
 		case <-ticker.C:
 			p.scanOnce(ctx, &state, out)
+		}
+	}
+}
+
+func (p *DockerProvider) watchEventsLoop(ctx context.Context, watcher ContainerEventWatcher, triggerCh chan<- struct{}) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := watcher.WatchEvents(ctx, func() {
+			select {
+			case triggerCh <- struct{}{}:
+			default:
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		p.logger.Debug("docker /events stream disconnected; falling back to periodic polling until reconnect", "err", err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > 15*time.Second {
+			backoff = 15 * time.Second
 		}
 	}
 }
@@ -363,6 +406,44 @@ func (l *DockerHTTPLister) ListRunning(ctx context.Context) ([]DockerContainer, 
 		return nil, fmt.Errorf("decoding docker containers: %w", err)
 	}
 	return containers, nil
+}
+
+// WatchEvents subscribes to Docker Engine's streaming `/events` endpoint for container
+// start/stop/die lifecycle transitions and invokes onEvent on each notification.
+func (l *DockerHTTPLister) WatchEvents(ctx context.Context, onEvent func()) error {
+	filters := url.QueryEscape(`{"type":["container"],"event":["start","stop","die"]}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.baseURL+"/events?filters="+filters, nil)
+	if err != nil {
+		return err
+	}
+	streamClient := &http.Client{
+		Transport: l.client.Transport,
+		Timeout:   0, // Persistent streaming endpoint; bounded by ctx cancellation.
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("docker /events returned status %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 8*1024), 256*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if onEvent != nil {
+			onEvent()
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("docker /events stream closed")
 }
 
 // DockerCLILister falls back to `docker ps --format json` (or `wsl docker ps` when WSLDistro is set).
