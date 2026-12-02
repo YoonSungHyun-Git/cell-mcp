@@ -59,8 +59,16 @@ const dashboardHTML = `<!DOCTYPE html>
     <span>Streamable HTTP: <code id="epMCP"></code></span>
     <span>Legacy SSE: <code id="epSSE"></code></span>
     <span>Register API: <code>POST /api/v1/register</code></span>
+    <button onclick="toggleAuthBar()" style="padding:3px 8px;">Auth</button>
   </div>
 </header>
+<div id="authBar" style="display:none; padding:10px 24px; background:#141e36; border-bottom:1px solid var(--border); gap:8px; align-items:center; flex-wrap:wrap;">
+  <span class="muted">Bearer Token (required when auth_token is set):</span>
+  <input id="authInput" type="password" placeholder="Paste bearer token..." style="min-width:240px;" />
+  <button onclick="saveToken()">Save</button>
+  <button class="danger" onclick="clearToken()">Clear</button>
+  <span id="authMsg" class="muted"></span>
+</div>
 <main>
   <section class="stats">
     <div class="stat"><div class="label">Absorbed Servers</div><div class="val" id="stServers">-</div><div class="sub" id="stPeers">-</div></div>
@@ -109,9 +117,42 @@ const dashboardHTML = `<!DOCTYPE html>
   document.getElementById('epSSE').textContent = origin + '/sse';
   let selectedToolName = '';
 
+  function getToken() { return sessionStorage.getItem('cell_mcp_token') || ''; }
+  function toggleAuthBar(forceShow) {
+    const bar = document.getElementById('authBar');
+    const show = forceShow === true ? true : bar.style.display === 'none';
+    bar.style.display = show ? 'flex' : 'none';
+    if (show) document.getElementById('authInput').value = getToken();
+  }
+  function saveToken() {
+    const tok = document.getElementById('authInput').value.trim();
+    if (tok) sessionStorage.setItem('cell_mcp_token', tok);
+    else sessionStorage.removeItem('cell_mcp_token');
+    document.getElementById('authMsg').textContent = 'Saved.';
+    refreshStatus();
+    refreshTools();
+  }
+  function clearToken() {
+    sessionStorage.removeItem('cell_mcp_token');
+    document.getElementById('authInput').value = '';
+    document.getElementById('authMsg').textContent = 'Cleared.';
+    refreshStatus();
+  }
+  async function authFetch(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {});
+    const tok = getToken();
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+    const r = await fetch(url, Object.assign({}, opts, { headers }));
+    if (r.status === 401) {
+      toggleAuthBar(true);
+      document.getElementById('authMsg').textContent = '401 Unauthorized — enter valid Bearer token.';
+    }
+    return r;
+  }
+
   async function refreshStatus() {
     try {
-      const r = await fetch('/status');
+      const r = await authFetch('/status');
       if (!r.ok) return;
       const s = await r.json();
       document.getElementById('cellMeta').textContent = s.cell_id + ' · v' + s.version;
@@ -150,7 +191,7 @@ const dashboardHTML = `<!DOCTYPE html>
   async function refreshTools() {
     try {
       const q = document.getElementById('toolQuery').value;
-      const r = await fetch('/api/v1/tools?limit=50&q=' + encodeURIComponent(q));
+      const r = await authFetch('/api/v1/tools?limit=50&q=' + encodeURIComponent(q));
       if (!r.ok) return;
       const data = await r.json();
       const items = data.tools || [];
@@ -181,7 +222,7 @@ const dashboardHTML = `<!DOCTYPE html>
     try { args = JSON.parse(document.getElementById('toolArgs').value || '{}'); }
     catch (e) { document.getElementById('toolOut').textContent = 'Invalid JSON: ' + e.message; return; }
     document.getElementById('toolOut').textContent = 'Calling...';
-    const r = await fetch('/api/v1/tools/call', {
+    const r = await authFetch('/api/v1/tools/call', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: selectedToolName, arguments: args })
@@ -196,7 +237,7 @@ const dashboardHTML = `<!DOCTYPE html>
     const url = document.getElementById('regURL').value.trim();
     const transport = document.getElementById('regTransport').value;
     if (!name || !url) return;
-    const r = await fetch('/api/v1/register', {
+    const r = await authFetch('/api/v1/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, url, transport })
@@ -211,7 +252,7 @@ const dashboardHTML = `<!DOCTYPE html>
   }
 
   async function removeServer(name) {
-    await fetch('/api/v1/register/' + encodeURIComponent(name), { method: 'DELETE' });
+    await authFetch('/api/v1/register/' + encodeURIComponent(name), { method: 'DELETE' });
     setTimeout(() => { refreshStatus(); refreshTools(); }, 200);
   }
 

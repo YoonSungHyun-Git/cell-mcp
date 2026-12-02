@@ -478,14 +478,14 @@ func (c *CellConfig) ApplyDefaults() {
 }
 
 // EnableAutoGateway configures a zero-config network auto-absorption MCP gateway:
-// dual Streamable HTTP + SSE upstream, adaptive tool routing, Docker auto-probe,
-// localhost + LAN subnet MCP scanning, and LAN mDNS peering.
+// dual Streamable HTTP + SSE upstream (safely bound to 127.0.0.1:8080 by default),
+// adaptive tool routing, Docker auto-probe, localhost + LAN subnet MCP scanning, and mDNS.
 func (c *CellConfig) EnableAutoGateway() {
 	if c.Upstream.Transport == "" || c.Upstream.Transport == TransportStdio {
 		c.Upstream.Transport = TransportHTTP
 	}
-	if c.Upstream.Address == "" || c.Upstream.Address == "127.0.0.1:8080" {
-		c.Upstream.Address = "0.0.0.0:8080"
+	if c.Upstream.Address == "" {
+		c.Upstream.Address = "127.0.0.1:8080"
 	}
 	if c.Routing.Mode == "" || c.Routing.Mode == RoutingModeDirect {
 		c.Routing.Mode = RoutingModeAuto

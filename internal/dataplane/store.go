@@ -104,6 +104,13 @@ func (s *Store) ThresholdBytes() int { return s.cfg.ThresholdBytes }
 
 // Put stores raw bytes, profiles their structure, enforces LRU memory budget, and returns the Blob.
 func (s *Store) Put(sourceTool string, raw []byte, mimeType string) *Blob {
+	blob, _ := s.PutWithProfile(sourceTool, raw, mimeType)
+	return blob
+}
+
+// PutWithProfile stores raw bytes and returns both the stored Blob and its computed Profile
+// so callers do not have to parse/profile large payloads twice.
+func (s *Store) PutWithProfile(sourceTool string, raw []byte, mimeType string) (*Blob, Profile) {
 	copied := make([]byte, len(raw))
 	copy(copied, raw)
 
@@ -146,7 +153,7 @@ func (s *Store) Put(sourceTool string, raw []byte, mimeType string) *Blob {
 
 	s.totalStored.Add(1)
 	s.totalSpilled.Add(uint64(len(copied)))
-	return blob
+	return blob, prof
 }
 
 // Get retrieves a non-expired Blob by ID (or full cell-ref:// URI) and updates LRU recency.
