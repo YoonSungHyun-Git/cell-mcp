@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: release
@@ -57,13 +58,15 @@ jobs:
           set -euo pipefail
 
           CREATE_TAG="true"
+          PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
           if [ -n "$INPUT_VERSION" ]; then
             VERSION="$INPUT_VERSION"
           elif [ "$REF_TYPE" = "tag" ]; then
             VERSION="$REF_NAME"
             CREATE_TAG="false"
+            PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | grep -Fxv "$VERSION" | head -n 1 || true)"
           else
-            LATEST_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+            LATEST_TAG="$PREV_TAG"
             if [ -z "$LATEST_TAG" ]; then
               MAJOR=1
               MINOR=2
@@ -97,8 +100,9 @@ jobs:
             done
           fi
 
-          echo "Resolved release version: ${VERSION} (create_tag=${CREATE_TAG})"
+          echo "Resolved release version: ${VERSION} (prev_tag=${PREV_TAG}, create_tag=${CREATE_TAG})"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
           echo "create_tag=${CREATE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Cross-compile release archives
@@ -163,6 +167,58 @@ jobs:
           git tag -a "$VERSION" -m "Release $VERSION"
           git push origin "$VERSION"
 
+      - name: Generate structured release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          PREV_TAG: ${{ steps.ver.outputs.prev_tag }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NOTES="dist/release-notes.md"
+          : > "$NOTES"
+
+          # 1. Include the merged PR's structured summary body if this release came from a PR merge.
+          PR_BODY="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[0].body // ""' 2>/dev/null || true)"
+          if [ -n "$(echo "$PR_BODY" | tr -d '[:space:]')" ]; then
+            printf '%s\n\n' "$PR_BODY" >> "$NOTES"
+          fi
+
+          # 2. Group non-merge commits since the previous release tag by Conventional Commit type.
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          FEATS="$(git log "$RANGE" --no-merges --pretty=format:'- %s (`%h`)' | grep -E '^- feat(\([^)]+\))?!?:' || true)"
+          FIXES="$(git log "$RANGE" --no-merges --pretty=format:'- %s (`%h`)' | grep -E '^- (fix|bug)(\([^)]+\))?!?:' || true)"
+          OTHERS="$(git log "$RANGE" --no-merges --pretty=format:'- %s (`%h`)' | grep -Ev '^- (feat|fix|bug)(\([^)]+\))?!?:' || true)"
+
+          if [ -n "$FEATS" ] || [ -n "$FIXES" ] || [ -n "$OTHERS" ]; then
+            printf '## Commits\n' >> "$NOTES"
+            if [ -n "$FEATS" ]; then
+              printf '\n### Features\n%s\n' "$FEATS" >> "$NOTES"
+            fi
+            if [ -n "$FIXES" ]; then
+              printf '\n### Bug Fixes\n%s\n' "$FIXES" >> "$NOTES"
+            fi
+            if [ -n "$OTHERS" ]; then
+              printf '\n### Other Changes\n%s\n' "$OTHERS" >> "$NOTES"
+            fi
+            printf '\n' >> "$NOTES"
+          fi
+
+          # 3. Full Changelog compare link.
+          if [ -n "$PREV_TAG" ]; then
+            printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV_TAG" "$VERSION" >> "$NOTES"
+          else
+            printf '**Full Changelog**: https://github.com/%s/commits/%s\n' "$REPO" "$VERSION" >> "$NOTES"
+          fi
+
+          cat "$NOTES"
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -171,4 +227,4 @@ jobs:
           set -euo pipefail
           gh release create "$VERSION" dist/cell-mcp_* dist/checksums.txt \
             --title "cell-mcp ${VERSION}" \
-            --generate-notes
+            --notes-file dist/release-notes.md
