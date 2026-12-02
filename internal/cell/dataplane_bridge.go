@@ -35,19 +35,36 @@ func (c *Cell) maybeSpillToolResult(qualifiedToolName string, res *mcp.CallToolR
 	spilled := false
 	newContents := make([]mcp.Content, 0, len(res.Content))
 	for _, content := range res.Content {
-		tc, ok := content.(*mcp.TextContent)
-		if !ok || len(tc.Text) < threshold {
+		switch cItem := content.(type) {
+		case *mcp.TextContent:
+			if len(cItem.Text) < threshold {
+				newContents = append(newContents, content)
+				continue
+			}
+			raw := []byte(cItem.Text)
+			blob, prof := c.dataPlane.PutWithProfile(qualifiedToolName, raw, "")
+			card := dataplane.BuildHandleCard(blob, prof)
+			c.dataPlane.RecordSpillSavings(len(raw), len(card))
+
+			newContents = append(newContents, &mcp.TextContent{Text: card})
+			spilled = true
+
+		case *mcp.ImageContent:
+			if len(cItem.Data) < threshold {
+				newContents = append(newContents, content)
+				continue
+			}
+			blob, prof := c.dataPlane.PutBinary(qualifiedToolName, cItem.Data, cItem.MIMEType)
+			card := dataplane.BuildHandleCard(blob, prof)
+			// Base64 overhead on wire is ~4/3 of raw binary length.
+			c.dataPlane.RecordSpillSavings((len(cItem.Data)*4)/3, len(card))
+
+			newContents = append(newContents, &mcp.TextContent{Text: card})
+			spilled = true
+
+		default:
 			newContents = append(newContents, content)
-			continue
 		}
-
-		raw := []byte(tc.Text)
-		blob, prof := c.dataPlane.PutWithProfile(qualifiedToolName, raw, "")
-		card := dataplane.BuildHandleCard(blob, prof)
-		c.dataPlane.RecordSpillSavings(len(raw), len(card))
-
-		newContents = append(newContents, &mcp.TextContent{Text: card})
-		spilled = true
 	}
 
 	if !spilled {
@@ -234,10 +251,9 @@ func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mc
 		}
 
 		lastRes = rawRes
-		// Capture step's primary text output into the Data Plane for subsequent steps.
+		// Capture step's primary output (text or binary image) into the Data Plane for subsequent steps.
 		if idx < len(in.Steps)-1 {
-			rawText := extractPrimaryText(rawRes)
-			blob := c.dataPlane.Put(step.Tool, []byte(rawText), "")
+			blob := c.storePipeStepOutput(step.Tool, rawRes)
 			stepRefs = append(stepRefs, blob.URI)
 		}
 	}
@@ -266,12 +282,79 @@ func substitutePipePlaceholders(rawArgs json.RawMessage, stepRefs []string) json
 	if len(rawArgs) == 0 || len(stepRefs) == 0 {
 		return rawArgs
 	}
-	s := string(rawArgs)
-	s = strings.ReplaceAll(s, "$prev", stepRefs[len(stepRefs)-1])
-	for i, ref := range stepRefs {
-		s = strings.ReplaceAll(s, fmt.Sprintf("$steps[%d]", i), ref)
+	var root any
+	if err := json.Unmarshal(rawArgs, &root); err != nil {
+		return rawArgs
 	}
-	return json.RawMessage(s)
+	replaced := walkPipePlaceholders(root, stepRefs)
+	out, err := json.Marshal(replaced)
+	if err != nil {
+		return rawArgs
+	}
+	return out
+}
+
+func walkPipePlaceholders(node any, stepRefs []string) any {
+	switch v := node.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, child := range v {
+			out[k] = walkPipePlaceholders(child, stepRefs)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, child := range v {
+			out[i] = walkPipePlaceholders(child, stepRefs)
+		}
+		return out
+	case string:
+		lastRef := stepRefs[len(stepRefs)-1]
+		// 1. Exact value reference: "$prev", "$prev#$.field", "$steps[0]", "$steps[0]#..."
+		if v == "$prev" {
+			return lastRef
+		}
+		if strings.HasPrefix(v, "$prev#") {
+			return lastRef + strings.TrimPrefix(v, "$prev")
+		}
+		for i, ref := range stepRefs {
+			tok := fmt.Sprintf("$steps[%d]", i)
+			if v == tok {
+				return ref
+			}
+			if strings.HasPrefix(v, tok+"#") {
+				return ref + strings.TrimPrefix(v, tok)
+			}
+		}
+		// 2. Explicit template interpolation inside a larger string: "{{$prev}}" or "{{$steps[0]#...}}"
+		if strings.Contains(v, "{{$") {
+			s := strings.ReplaceAll(v, "{{$prev}}", "{{"+lastRef+"}}")
+			s = strings.ReplaceAll(s, "{{$prev#", "{{"+lastRef+"#")
+			for i, ref := range stepRefs {
+				tok := fmt.Sprintf("$steps[%d]", i)
+				s = strings.ReplaceAll(s, "{{"+tok+"}}", "{{"+ref+"}}")
+				s = strings.ReplaceAll(s, "{{"+tok+"#", "{{"+ref+"#")
+			}
+			return s
+		}
+		// Leave plain text containing "$prev" untouched.
+		return v
+	default:
+		return v
+	}
+}
+
+func (c *Cell) storePipeStepOutput(tool string, res *mcp.CallToolResult) *dataplane.Blob {
+	if res != nil {
+		for _, content := range res.Content {
+			if img, ok := content.(*mcp.ImageContent); ok && len(img.Data) > 0 {
+				blob, _ := c.dataPlane.PutBinary(tool, img.Data, img.MIMEType)
+				return blob
+			}
+		}
+	}
+	rawText := extractPrimaryText(res)
+	return c.dataPlane.Put(tool, []byte(rawText), "")
 }
 
 func extractPrimaryText(res *mcp.CallToolResult) string {

@@ -50,9 +50,11 @@ type CellConfig struct {
 
 // DataPlaneConfig configures the Zero-Copy MCP Data Plane (handle-based direct tool-to-tool IPC).
 type DataPlaneConfig struct {
-	Enabled        *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`               // Defaults to true
+	Enabled        *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`                 // Defaults to true
 	ThresholdBytes int           `yaml:"threshold_bytes,omitempty" json:"threshold_bytes,omitempty"` // Outputs >= threshold spill to cell-ref:// handles (default 4096)
 	MaxMemoryMB    int           `yaml:"max_memory_mb,omitempty" json:"max_memory_mb,omitempty"`     // LRU memory budget in MiB (default 256)
+	DiskSpillMB    int           `yaml:"disk_spill_mb,omitempty" json:"disk_spill_mb,omitempty"`     // Single blobs >= DiskSpillMB spill to temp files instead of RAM (default 10)
+	SpillDir       string        `yaml:"spill_dir,omitempty" json:"spill_dir,omitempty"`             // Optional directory for disk-spilled blobs
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
 }
 
@@ -417,6 +419,9 @@ func (c *CellConfig) ApplyDefaults() {
 	}
 	if c.DataPlane.MaxMemoryMB <= 0 {
 		c.DataPlane.MaxMemoryMB = 256
+	}
+	if c.DataPlane.DiskSpillMB <= 0 {
+		c.DataPlane.DiskSpillMB = 10
 	}
 	if c.DataPlane.TTL <= 0 {
 		c.DataPlane.TTL = 30 * time.Minute

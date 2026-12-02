@@ -150,6 +150,8 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		Enabled:        cfg.DataPlane.IsEnabled(),
 		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
 		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
+		DiskSpillBytes: cfg.DataPlane.DiskSpillMB << 20,
+		SpillDir:       cfg.DataPlane.SpillDir,
 		DefaultTTL:     cfg.DataPlane.TTL,
 	})
 	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
@@ -491,6 +493,9 @@ func (c *Cell) Shutdown() {
 	}
 	stopWG.Wait()
 	c.wg.Wait()
+	if c.dataPlane != nil {
+		c.dataPlane.Close()
+	}
 	c.logger.Info("cell shutdown complete")
 }
 
