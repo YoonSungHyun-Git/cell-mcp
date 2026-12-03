@@ -156,8 +156,10 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
 		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
 		DiskSpillBytes: cfg.DataPlane.DiskSpillMB << 20,
+		MaxDiskBytes:   int64(cfg.DataPlane.MaxDiskMB) << 20,
 		SpillDir:       cfg.DataPlane.SpillDir,
 		DefaultTTL:     cfg.DataPlane.TTL,
+		ReapInterval:   time.Minute,
 	})
 	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
 
@@ -719,7 +721,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
 		err := fmt.Errorf("tool %q is currently unavailable", qualifiedName)
-		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		c.metrics.Record(unknownToolMetricKey, time.Since(start), err.Error())
 		return toolErrorResult(err), nil
 	}
 	if err := c.policy.Check(qualifiedName, entry.Tool); err != nil {

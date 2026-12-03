@@ -65,6 +65,8 @@ type Stats struct {
 	DiskBlobs              int    `json:"disk_blobs"`
 	UsedBytes              int64  `json:"used_bytes"`
 	MaxBytes               int64  `json:"max_bytes"`
+	UsedDiskBytes          int64  `json:"used_disk_bytes"`
+	MaxDiskBytes           int64  `json:"max_disk_bytes"`
 	TotalBlobsStored       uint64 `json:"total_blobs_stored"`
 	TotalBytesSpilled      uint64 `json:"total_bytes_spilled"`
 	TotalBytesResolved     uint64 `json:"total_bytes_resolved"`
@@ -72,28 +74,35 @@ type Stats struct {
 	EstimatedTokensSaved   uint64 `json:"estimated_tokens_saved"`
 }
 
-// StoreConfig configures memory limits, disk spill threshold, and retention for the Data Plane store.
+// StoreConfig configures memory limits, disk spill threshold/quota, and retention for the Data Plane store.
 type StoreConfig struct {
 	Enabled        bool
 	ThresholdBytes int
 	MaxMemoryBytes int64
 	DiskSpillBytes int
+	MaxDiskBytes   int64
 	SpillDir       string
 	DefaultTTL     time.Duration
+	ReapInterval   time.Duration // Optional background TTL cleanup interval (call Close() to stop)
 }
 
-// Store is a thread-safe, memory-bounded LRU + TTL store with automatic spill-to-disk
+// Store is a thread-safe, memory- and disk-bounded LRU + TTL store with automatic spill-to-disk
 // for very large payloads.
 type Store struct {
 	cfg StoreConfig
 
-	mu          sync.Mutex
-	items       map[string]*list.Element
-	lru         *list.List // front = most recently used
-	usedBytes   int64
-	diskBlobs   int
-	spillDir    string
-	ownsSpill   bool
+	mu            sync.Mutex
+	items         map[string]*list.Element
+	lru           *list.List // front = most recently used
+	usedBytes     int64
+	usedDiskBytes int64
+	diskBlobs     int
+	spillDir      string
+	ownsSpill     bool
+
+	closeOnce sync.Once
+	closeCh   chan struct{}
+	reapDone  chan struct{}
 
 	totalStored    atomic.Uint64
 	totalSpilled   atomic.Uint64
@@ -113,14 +122,40 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.DiskSpillBytes <= 0 {
 		cfg.DiskSpillBytes = 10 << 20 // 10 MiB
 	}
+	if cfg.MaxDiskBytes <= 0 {
+		cfg.MaxDiskBytes = 1024 << 20 // 1 GiB
+	}
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = 30 * time.Minute
 	}
-	return &Store{
+	s := &Store{
 		cfg:      cfg,
 		items:    make(map[string]*list.Element),
 		lru:      list.New(),
 		spillDir: cfg.SpillDir,
+		closeCh:  make(chan struct{}),
+	}
+	if cfg.ReapInterval > 0 {
+		s.reapDone = make(chan struct{})
+		go s.reapLoop(cfg.ReapInterval)
+	}
+	return s
+}
+
+func (s *Store) reapLoop(interval time.Duration) {
+	defer close(s.reapDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case now := <-ticker.C:
+			s.mu.Lock()
+			s.evictExpiredLocked(now)
+			s.mu.Unlock()
+		}
 	}
 }
 
@@ -199,6 +234,7 @@ func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, pro
 			blob.OnDisk = true
 			blob.DiskPath = path
 			s.diskBlobs++
+			s.usedDiskBytes += int64(blob.SizeBytes)
 			spilledToDisk = true
 		}
 	}
@@ -276,8 +312,18 @@ func (s *Store) Delete(idOrURI string) bool {
 	return true
 }
 
-// Close removes all stored blobs and cleans up any temporary spill directory created by this Store.
+// Close stops the background TTL reaper, removes all stored blobs, and cleans up
+// any temporary spill directory created by this Store.
 func (s *Store) Close() {
+	s.closeOnce.Do(func() {
+		if s.closeCh != nil {
+			close(s.closeCh)
+		}
+		if s.reapDone != nil {
+			<-s.reapDone
+		}
+	})
+
 	s.mu.Lock()
 	for e := s.lru.Front(); e != nil; {
 		next := e.Next()
@@ -344,6 +390,7 @@ func (s *Store) Stats() Stats {
 	s.evictExpiredLocked(time.Now())
 	active := s.lru.Len()
 	used := s.usedBytes
+	usedDisk := s.usedDiskBytes
 	disk := s.diskBlobs
 	s.mu.Unlock()
 
@@ -354,6 +401,8 @@ func (s *Store) Stats() Stats {
 		DiskBlobs:              disk,
 		UsedBytes:              used,
 		MaxBytes:               s.cfg.MaxMemoryBytes,
+		UsedDiskBytes:          usedDisk,
+		MaxDiskBytes:           s.cfg.MaxDiskBytes,
 		TotalBlobsStored:       s.totalStored.Load(),
 		TotalBytesSpilled:      s.totalSpilled.Load(),
 		TotalBytesResolved:     s.totalResolved.Load(),
@@ -374,13 +423,35 @@ func (s *Store) evictExpiredLocked(now time.Time) {
 }
 
 func (s *Store) evictToBudgetLocked() {
-	for s.usedBytes > s.cfg.MaxMemoryBytes && s.lru.Len() > 1 {
-		oldest := s.lru.Back()
-		if oldest == nil {
+	newest := s.lru.Front()
+	for s.usedBytes > s.cfg.MaxMemoryBytes {
+		victim := s.findOldestByTierLocked(false, newest)
+		if victim == nil {
 			break
 		}
-		s.removeElementLocked(oldest)
+		s.removeElementLocked(victim)
 	}
+	if s.cfg.MaxDiskBytes > 0 {
+		for s.usedDiskBytes > s.cfg.MaxDiskBytes {
+			victim := s.findOldestByTierLocked(true, newest)
+			if victim == nil {
+				break
+			}
+			s.removeElementLocked(victim)
+		}
+	}
+}
+
+func (s *Store) findOldestByTierLocked(onDisk bool, exclude *list.Element) *list.Element {
+	for e := s.lru.Back(); e != nil; e = e.Prev() {
+		if e == exclude {
+			continue
+		}
+		if e.Value.(*Blob).OnDisk == onDisk {
+			return e
+		}
+	}
+	return nil
 }
 
 func (s *Store) removeElementLocked(e *list.Element) {
@@ -393,6 +464,10 @@ func (s *Store) removeElementLocked(e *list.Element) {
 		s.diskBlobs--
 		if s.diskBlobs < 0 {
 			s.diskBlobs = 0
+		}
+		s.usedDiskBytes -= int64(b.SizeBytes)
+		if s.usedDiskBytes < 0 {
+			s.usedDiskBytes = 0
 		}
 	} else {
 		s.usedBytes -= int64(b.SizeBytes)
