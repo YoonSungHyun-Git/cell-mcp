@@ -36,16 +36,31 @@ type toolMetricEntry struct {
 	lastCalledAt   time.Time
 }
 
+const (
+	defaultMaxTrackedTools = 1000
+	unknownToolMetricKey   = "__unknown__"
+	overflowToolMetricKey  = "__other__"
+)
+
 type toolMetrics struct {
 	mu          sync.RWMutex
+	maxEntries  int
 	totalCalls  uint64
 	totalErrors uint64
 	byTool      map[string]*toolMetricEntry
 }
 
 func newToolMetrics() *toolMetrics {
+	return newToolMetricsWithCap(defaultMaxTrackedTools)
+}
+
+func newToolMetricsWithCap(maxEntries int) *toolMetrics {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxTrackedTools
+	}
 	return &toolMetrics{
-		byTool: make(map[string]*toolMetricEntry),
+		maxEntries: maxEntries,
+		byTool:     make(map[string]*toolMetricEntry),
 	}
 }
 
@@ -66,8 +81,14 @@ func (m *toolMetrics) Record(toolName string, dur time.Duration, errMsg string) 
 	m.totalCalls++
 	e, ok := m.byTool[toolName]
 	if !ok {
-		e = &toolMetricEntry{}
-		m.byTool[toolName] = e
+		if len(m.byTool) >= m.maxEntries {
+			toolName = overflowToolMetricKey
+			e, ok = m.byTool[toolName]
+		}
+		if !ok {
+			e = &toolMetricEntry{}
+			m.byTool[toolName] = e
+		}
 	}
 	e.calls++
 	e.totalLatencyNs += durNs

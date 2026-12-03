@@ -37,11 +37,25 @@ routing:
   # Optional glob patterns for tools that stay directly exposed even in meta/semantic mode
   always_expose: []
 
+# Tool Access Control Policy (glob patterns + read-only mode)
+policy:
+  # Optional allowlist globs (empty = allow all except deny)
+  allow: []
+  # Denylist globs always take precedence over allow (applied across tools/list, execute_tool, and cell__ref_pipe)
+  deny: []
+    # - "*__delete_*"
+    # - "*__exec*"
+  # When true, only tools annotated with readOnlyHint=true are exposed and callable
+  read_only: false
+
 # Zero-Copy MCP Data Plane (Direct Tool-to-Tool IPC without LLM Context Round-Trip)
 dataplane:
   enabled: true
   threshold_bytes: 4096 # Tool outputs >= 4KB spill to cell-ref:// handles with schema+sample
-  max_memory_mb: 256    # LRU memory cap for stored zero-copy blobs
+  max_memory_mb: 256    # LRU memory cap for in-RAM zero-copy blobs
+  disk_spill_mb: 10     # Single blobs >= 10MB spill to temp files instead of RAM
+  max_disk_mb: 1024     # LRU disk quota for spilled temp files (default 1GiB)
+  spill_dir: ""         # Optional custom directory for disk-spilled blobs (default: OS temp dir)
   ttl: 30m              # Automatic expiration TTL for unused handles
 
 # Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)

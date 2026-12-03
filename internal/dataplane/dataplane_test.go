@@ -271,3 +271,45 @@ func TestDiskSpillReadDeleteAndClose(t *testing.T) {
 		t.Fatalf("expected Close() to remove spill file %q, stat err=%v", path2, err)
 	}
 }
+
+func TestDiskQuotaEvictionAndBackgroundTTLReaper(t *testing.T) {
+	spillDir := t.TempDir()
+	store := dataplane.NewStore(dataplane.StoreConfig{
+		Enabled:        true,
+		ThresholdBytes: 32,
+		DiskSpillBytes: 100,
+		MaxDiskBytes:   350, // Can hold at most 1~2 disk blobs of ~200B each.
+		SpillDir:       spillDir,
+		DefaultTTL:     120 * time.Millisecond,
+		ReapInterval:   25 * time.Millisecond,
+	})
+	defer store.Close()
+
+	chunk := []byte(`{"pad":"` + strings.Repeat("Z", 180) + `"}`) // ~192 bytes (>100B disk spill)
+	b1, _ := store.PutWithProfile("src__d1", chunk, "application/json")
+	b2, _ := store.PutWithProfile("src__d2", chunk, "application/json")
+	// b1 + b2 (~384B) > MaxDiskBytes (350B) -> b1 must be LRU-evicted and its file deleted!
+	if _, ok := store.Get(b1.ID); ok {
+		t.Fatal("expected oldest disk blob b1 to be evicted by MaxDiskBytes quota")
+	}
+	if _, err := os.Stat(b1.DiskPath); !os.IsNotExist(err) {
+		t.Fatalf("expected evicted disk blob file %q to be deleted, stat err=%v", b1.DiskPath, err)
+	}
+	if _, ok := store.Get(b2.ID); !ok {
+		t.Fatal("expected newest disk blob b2 to remain active")
+	}
+	if stats := store.Stats(); stats.UsedDiskBytes != int64(len(chunk)) || stats.MaxDiskBytes != 350 {
+		t.Fatalf("unexpected disk quota stats: %+v", stats)
+	}
+
+	// Wait for background TTL reaper without calling Put/Get/Stats; temp file must vanish automatically!
+	b2Path := b2.DiskPath
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(b2Path); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected background TTL reaper to delete expired disk spill file %q", b2Path)
+}

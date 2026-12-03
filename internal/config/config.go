@@ -62,6 +62,7 @@ type DataPlaneConfig struct {
 	ThresholdBytes int           `yaml:"threshold_bytes,omitempty" json:"threshold_bytes,omitempty"` // Outputs >= threshold spill to cell-ref:// handles (default 4096)
 	MaxMemoryMB    int           `yaml:"max_memory_mb,omitempty" json:"max_memory_mb,omitempty"`     // LRU memory budget in MiB (default 256)
 	DiskSpillMB    int           `yaml:"disk_spill_mb,omitempty" json:"disk_spill_mb,omitempty"`     // Single blobs >= DiskSpillMB spill to temp files instead of RAM (default 10)
+	MaxDiskMB      int           `yaml:"max_disk_mb,omitempty" json:"max_disk_mb,omitempty"`         // LRU disk spill budget in MiB (default 1024)
 	SpillDir       string        `yaml:"spill_dir,omitempty" json:"spill_dir,omitempty"`             // Optional directory for disk-spilled blobs
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
 }
@@ -430,6 +431,9 @@ func (c *CellConfig) ApplyDefaults() {
 	}
 	if c.DataPlane.DiskSpillMB <= 0 {
 		c.DataPlane.DiskSpillMB = 10
+	}
+	if c.DataPlane.MaxDiskMB <= 0 {
+		c.DataPlane.MaxDiskMB = 1024
 	}
 	if c.DataPlane.TTL <= 0 {
 		c.DataPlane.TTL = 30 * time.Minute

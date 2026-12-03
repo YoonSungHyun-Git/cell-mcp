@@ -269,7 +269,7 @@ func (c *Cell) callDownstreamRaw(ctx context.Context, qualifiedName string, rawA
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
 		err := fmt.Errorf("tool %q is currently unavailable", qualifiedName)
-		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
+		c.metrics.Record(unknownToolMetricKey, time.Since(start), err.Error())
 		return nil, err
 	}
 	if err := c.policy.Check(qualifiedName, entry.Tool); err != nil {
