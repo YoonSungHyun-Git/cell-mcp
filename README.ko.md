@@ -85,19 +85,20 @@ sequenceDiagram
 ## 주요 기능
 
 ### 1. 자동 흡수 (Auto-Discovery)
-- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, 같은 네트워크의 IPv4 `/24` 대역은 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여합니다.
-- **Docker 무라벨 프로빙 & WSL 지원**: `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙합니다(DB/SSH 등 인프라 포트는 스킵). Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔할 수 있고, `cell.mcp.transport=stdio` + `cell.mcp.command` 라벨로 `docker exec -i` 연결도 지원합니다.
-- **셀프 등록 API**: `POST /api/v1/register` (TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다.
+- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, 같은 네트워크의 IPv4 `/24` 대역은 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다.
+- **Docker 무라벨 프로빙, `/events` 스트림 & WSL 지원**: Unix 소켓/HTTP 연결 시 Docker Engine `/events`(`start`/`stop`/`die`) 스트림을 구독해 컨테이너 기동·종료를 즉시 반영합니다(CLI 환경에서는 주기 폴링으로 자동 폴백). `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙하며(DB/SSH 등 인프라 포트는 스킵), Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔하고 `docker exec -i` 연결도 지원합니다.
+- **셀프 등록 API**: `POST /api/v1/register`(원격 `http`/`sse`만 허용, RCE 방지를 위해 `stdio` 차단, TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다.
 - **파일 / 플러그인 / `mcp.json` 감시**: `cell.yaml` 핫리로드, 플러그인 폴더 내 매니페스트·실행 파일 감시, 기존 Claude/Cursor/VS Code의 `{"mcpServers": {...}}` JSON 자동 임포트를 지원합니다.
 - **mDNS P2P 군집화**: 외부 라이브러리 없이 RFC 6762 `_cell-mcp._tcp.local.` mDNS 광고/탐색을 구현했습니다. 공유 토큰 원문을 LAN에 노출하지 않고 `HMAC-SHA256` 증명으로 검증하며, `X-Cell-Hops` 헤더로 다중 홉 순환 루프(`508 Loop Detected`)를 막습니다.
 
-### 2. 트랜스포트 멀티플렉싱 & 내장 대시보드
-- 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. (구형 SSE 전용 MCP를 흡수해 Antigravity 같은 Streamable HTTP 전용 클라이언트에 연결하는 브릿지로도 쓸 수 있습니다.)
-- 브라우저에서 `http://127.0.0.1:8080/` 을 열면 별도 프론트엔드 빌드 없이 흡수된 서버 상태, 출처, Circuit Breaker 상태, 도구 검색, 라이브 호출 테스트, Zero-Copy 절감 토큰 카운터를 바로 볼 수 있습니다.
+### 2. 트랜스포트 멀티플렉싱, 관측성 & 내장 대시보드
+- 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. `-auto` 기본 바인딩은 `127.0.0.1:8080`이며, `auth_token` 없이 비루프백 주소에 바인딩하면 경고 로그를 남깁니다.
+- 브라우저에서 `http://127.0.0.1:8080/` 을 열면 별도 프론트엔드 빌드 없이 흡수된 서버 상태, 출처, Circuit Breaker 상태, 도구 검색, 라이브 호출 테스트, Zero-Copy 절감 토큰 카운터, 도구별 호출 수·에러·응답시간 메트릭을 바로 볼 수 있고, `auth_token` 설정 시 `sessionStorage` 기반 Bearer 인증 바를 제공합니다.
 
-### 3. 컨텍스트 최적화 & 장애 격리
+### 3. 컨텍스트 최적화, 접근 제어 & 장애 격리
 - **적응형 라우팅 (`direct` / `auto` / `meta` / `semantic`)**: 도구 수가 임계치(기본 50개)를 넘으면 `auto` 모드가 자동으로 압축 모드로 전환합니다. `search_tools`, `execute_tool`은 상시 노출되어 새 MCP가 나중에 흡수돼도 클라이언트 재연결 없이 바로 검색·호출할 수 있습니다.
-- **Zero-Copy 연산자**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(`$prev` 체이닝), `cell__ref_list`를 기본 제공합니다.
+- **Zero-Copy Data Plane**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(JSON AST 기반 `$prev` 체이닝), `cell__ref_list`를 기본 제공합니다. 중첩 JSON Schema(`anyOf`/`oneOf` 포함) 재귀 타입 추론, `ImageContent` 바이너리 핸들화, 대용량 블롭 디스크 스필(`disk_spill_mb`, `max_disk_mb`) 및 주기적 TTL 자동 정리를 지원합니다.
+- **도구 접근 정책 (`policy`)**: `policy.allow`, `policy.deny` 글롭 패턴(예: `*__delete_*`)과 `policy.read_only`(`ReadOnlyHint` 강제)를 `tools/list`, `search_tools`, `bind_tools`, 직접 호출, `execute_tool`, `cell__ref_pipe` 전체 경로에 일관 적용합니다.
 - **Organelle 감독자**: 하위 서버마다 독립 고루틴, 주기적 `Ping`, `CircuitBreaker`, 지수 백오프 재시작을 적용해 특정 서버 장애가 전체 세션으로 번지지 않도록 격리합니다.
 
 ---
@@ -127,7 +128,13 @@ cell-mcp/
 
 ---
 
-## 빌드 및 실행
+## 설치 및 실행
+
+### 바이너리 바로 내려받기
+
+[GitHub Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases/latest)에서 OS/아키텍처별(`linux`/`darwin`/`windows`, `amd64`/`arm64`) 단일 바이너리와 `checksums.txt`를 바로 내려받을 수 있습니다.
+
+### 소스에서 빌드
 
 Go 1.25 이상이 필요합니다.
 
@@ -136,14 +143,21 @@ go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
 ```
 
+### Docker 실행
+
+```bash
+docker build -t cell-mcp .
+docker run --rm -p 8080:8080 cell-mcp
+```
+
 ### 무설정 자동 흡수 게이트웨이로 실행
 
 ```bash
-# 로컬 + LAN + Docker 자동 흡수 + 웹 대시보드 (http://127.0.0.1:8080/)
-./bin/cell-mcp -auto -addr 127.0.0.1:8080
+# 로컬 + LAN + Docker 자동 흡수 + 웹 대시보드 (기본 바인딩: http://127.0.0.1:8080/)
+./bin/cell-mcp -auto
 
 # Windows에서 WSL 내부 Docker까지 함께 스캔
-./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu -addr 127.0.0.1:8080
+./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu
 
 # 기존 mcp.json 임포트 포함
 ./bin/cell-mcp -auto -import-mcp-json "$HOME/.cursor/mcp.json"

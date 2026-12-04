@@ -85,19 +85,20 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 ## Features
 
 ### Auto-Discovery
-- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`).
-- **Docker Auto-Probe & WSL Support**: Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
-- **Self-Registration API**: `POST /api/v1/register` (with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens.
+- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers.
+- **Docker Auto-Probe, `/events` Stream & WSL Support**: Subscribes to Docker Engine `/events` (`start`/`stop`/`die`) for immediate container discovery when connected over Unix socket/HTTP (falling back to polling on CLI backends). Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
+- **Self-Registration API**: `POST /api/v1/register` (remote `http`/`sse` only; `stdio` is blocked over HTTP to prevent RCE, with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens.
 - **File, Plugin Dir, and `mcp.json` Watchers**: Hot-reloads `cell.yaml`, watches drop-in manifests/binaries in plugin folders, and imports standard `{"mcpServers": {...}}` configs from Claude Desktop, Cursor, or VS Code.
 - **mDNS P2P Peering**: Pure-Go RFC 6762 `_cell-mcp._tcp.local.` announcer/browser. Uses `HMAC-SHA256` cluster proofs over multicast so raw bearer tokens are never broadcast, and enforces transitive `X-Cell-Hops` loop detection (`508 Loop Detected`).
 
-### Transport Multiplexing & Web Dashboard
-- Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients.
-- Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, and zero-copy token savings.
+### Transport Multiplexing, Observability & Web Dashboard
+- Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default and logs a warning if exposed on a non-loopback address without `auth_token`.
+- Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, zero-copy token savings, per-tool call/error/latency metrics, and `sessionStorage`-backed Bearer token auth.
 
-### Context Optimization & Fault Isolation
+### Context Optimization, Access Policy & Fault Isolation
 - **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting.
-- **Zero-Copy Operators**: Built-in `cell__ref_inspect` (pagination/JSONPath/grep), `cell__ref_transform` (filter/sort/project/limit), `cell__ref_pipe` (`$prev` chaining), and `cell__ref_list`.
+- **Zero-Copy Data Plane**: Built-in `cell__ref_inspect` (pagination/JSONPath/grep), `cell__ref_transform` (filter/sort/project/limit), `cell__ref_pipe` (JSON AST `$prev` chaining), and `cell__ref_list`. Supports recursive nested JSON Schema resolution (`anyOf`/`oneOf`), binary/`ImageContent` handles, and bounded spill-to-disk (`disk_spill_mb`, `max_disk_mb`) with background TTL cleanup.
+- **Tool Access Policy**: `policy.allow`, `policy.deny` glob rules (e.g. `*__delete_*`), and `policy.read_only` (`ReadOnlyHint` enforcement) applied consistently across `tools/list`, `search_tools`, `bind_tools`, direct calls, `execute_tool`, and `cell__ref_pipe`.
 - **Organelle Supervisors**: Each downstream server runs in its own goroutine with periodic `Ping` checks, a Circuit Breaker, and exponential-backoff restarts.
 
 ---
@@ -127,7 +128,13 @@ cell-mcp/
 
 ---
 
-## Build & Run
+## Install & Run
+
+### Pre-built Binaries
+
+Download single-binary archives (`linux`/`darwin`/`windows`, `amd64`/`arm64`) with `checksums.txt` from [GitHub Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases/latest).
+
+### Build from Source
 
 Requires Go 1.25+.
 
@@ -136,14 +143,21 @@ go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
 ```
 
+### Docker
+
+```bash
+docker build -t cell-mcp .
+docker run --rm -p 8080:8080 cell-mcp
+```
+
 ### Zero-Config Auto-Absorption Gateway
 
 ```bash
 # Scan localhost + LAN + Docker and serve /mcp, /sse, and Web UI at http://127.0.0.1:8080/
-./bin/cell-mcp -auto -addr 127.0.0.1:8080
+./bin/cell-mcp -auto
 
 # On Windows, also scan native WSL2 Docker containers
-./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu -addr 127.0.0.1:8080
+./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu
 
 # Import existing Claude/Cursor mcp.json configs
 ./bin/cell-mcp -auto -import-mcp-json "$HOME/.cursor/mcp.json"
