@@ -33,6 +33,22 @@ type MeshStatus struct {
 }
 
 // StatusSnapshot describes the live health and capabilities of a Cell node.
+// AccessStatus summarizes who can reach the gateway and which tools policy hides.
+// It never includes the auth token itself.
+type AccessStatus struct {
+	Address                     string   `json:"address"`
+	Loopback                    bool     `json:"loopback"`
+	TokenRequired               bool     `json:"token_required"`
+	AllowUnauthenticatedControl bool     `json:"allow_unauthenticated_control,omitempty"`
+	AllowedHosts                []string `json:"allowed_hosts,omitempty"`
+	AllowedOrigins              []string `json:"allowed_origins,omitempty"`
+	PolicyAllow                 []string `json:"policy_allow,omitempty"`
+	PolicyDeny                  []string `json:"policy_deny,omitempty"`
+	PolicyReadOnly              bool     `json:"policy_read_only"`
+	HiddenByPolicy              int      `json:"hidden_by_policy"`
+	MetaThreshold               int      `json:"meta_threshold"`
+}
+
 type StatusSnapshot struct {
 	CellID               string             `json:"cell_id"`
 	CellName             string             `json:"cell_name"`
@@ -42,11 +58,13 @@ type StatusSnapshot struct {
 	EffectiveRoutingMode config.RoutingMode `json:"effective_routing_mode"`
 	TotalTools           int                `json:"total_tools"`
 	ExposedTools         int                `json:"exposed_tools"`
+	ClientTools          int                `json:"client_tools"` // tools/list size seen by MCP clients, gateway tools included
 	TotalResources       int                `json:"total_resources"`
 	TotalPrompts         int                `json:"total_prompts"`
 	DataPlane            dataplane.Stats    `json:"dataplane"`
 	Metrics              MetricsSnapshot    `json:"metrics"`
 	Mesh                 MeshStatus         `json:"mesh"`
+	Access               AccessStatus       `json:"access"`
 	Organelles           []OrganelleStatus  `json:"organelles"`
 }
 
@@ -104,6 +122,9 @@ type Cell struct {
 	dataPlane        *dataplane.Store
 	sessionOwners    sessionOwners
 	metrics          *toolMetrics
+	history          *metricsHistory
+	events           *eventLog
+	errWatch         errorWatch
 	policy           *toolPolicy
 	embedder         registry.Embedder
 	transportFactory TransportFactory
@@ -152,6 +173,8 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		organelles:       make(map[string]*Organelle),
 		exposedTools:     make(map[string]*mcp.Tool),
 		metrics:          newToolMetrics(),
+		history:          newMetricsHistory(defaultHistoryInterval, defaultHistoryCapacity),
+		events:           newEventLog(defaultEventCapacity),
 		policy:           newToolPolicy(cfg.Policy),
 		startedAt:        time.Now(),
 	}
@@ -294,6 +317,9 @@ func (c *Cell) Start(ctx context.Context) error {
 		}(p.Name(), evCh)
 	}
 
+	c.wg.Add(1)
+	go c.runHistorySampler(runCtx)
+
 	c.logger.Info("cell core started",
 		"providers", len(providers),
 		"configured_servers", len(c.cfg.Servers),
@@ -421,6 +447,26 @@ func (c *Cell) UnregisterServer(name string) error {
 	return c.DetachServer(name)
 }
 
+// RetryServer skips the remaining reconnect backoff of a server that is waiting to
+// reconnect. It returns ErrNotWaiting when the server is connected or connecting.
+func (c *Cell) RetryServer(name string) error {
+	org := c.getOrganelle(name)
+	if org == nil {
+		return fmt.Errorf("server %q not found", name)
+	}
+	if !org.RetryNow() {
+		return membrane.ErrNotWaiting
+	}
+	return nil
+}
+
+func toolTitle(t *mcp.Tool) string {
+	if t.Annotations != nil && t.Annotations.Title != "" {
+		return t.Annotations.Title
+	}
+	return t.Title
+}
+
 // SearchToolsSnapshot returns a JSON-serializable tool search result for the gateway UI/REST API.
 func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int) any {
 	ranked := c.reg.RankTools(ctx, query, "", limit)
@@ -430,6 +476,8 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 		Description string  `json:"description"`
 		Score       float64 `json:"score"`
 		InputSchema any     `json:"input_schema,omitempty"`
+		ReadOnly    bool    `json:"read_only"`
+		Title       string  `json:"title,omitempty"`
 	}
 	out := make([]item, 0, len(ranked))
 	for _, r := range ranked {
@@ -442,6 +490,8 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 			Description: r.Entry.Tool.Description,
 			Score:       r.Score,
 			InputSchema: r.Entry.Tool.InputSchema,
+			ReadOnly:    r.Entry.Tool.Annotations != nil && r.Entry.Tool.Annotations.ReadOnlyHint,
+			Title:       toolTitle(r.Entry.Tool),
 		})
 	}
 	return map[string]any{"tools": out}
@@ -465,8 +515,11 @@ func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
 		MaxHops:         c.cfg.Mesh.MaxHops,
 		Server:          c.server,
 		StatusFunc:      func() any { return c.Status() },
+		HistoryFunc:     func(window time.Duration) any { return c.MetricsHistory(window) },
 		RegisterFunc:    c.RegisterServer,
 		UnregisterFunc:  c.UnregisterServer,
+		RetryFunc:       c.RetryServer,
+		EventsFunc:      func(window time.Duration, limit int) any { return c.Activity(window, limit) },
 		SearchToolsFunc: c.SearchToolsSnapshot,
 		CallToolFunc:    c.InvokeTool,
 		OnListen: func(boundAddr string) {
@@ -591,6 +644,9 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 		organelleCallbacks{
 			onSync:       c.onOrganelleSync,
 			onDisconnect: c.onOrganelleDisconnect,
+			onEvent: func(server, kind, text string) {
+				c.recordEvent(kind, server, text)
+			},
 		},
 	)
 	c.organelles[srvCfg.Name] = org
@@ -626,6 +682,9 @@ func (c *Cell) detachServerWithSource(name, expectedSource string) error {
 	org.Stop()
 	c.onOrganelleDisconnect(name)
 	c.logger.Info("detached downstream organelle", "server", name, "source", org.source)
+	if expectedSource == "" {
+		c.recordEvent(EventKindServer, name, "detached through the API")
+	}
 	return nil
 }
 
@@ -634,7 +693,13 @@ func (c *Cell) Status() StatusSnapshot {
 	c.mu.RLock()
 	orgs := make([]OrganelleStatus, 0, len(c.organelles))
 	for _, org := range c.organelles {
-		orgs = append(orgs, org.Status())
+		st := org.Status()
+		if st.Source == "register-api" && c.pushProvider != nil {
+			if exp, ok := c.pushProvider.ExpiresAt(st.Name); ok {
+				st.LeaseEndsAt = &exp
+			}
+		}
+		orgs = append(orgs, st)
 	}
 	c.mu.RUnlock()
 
@@ -659,6 +724,7 @@ func (c *Cell) Status() StatusSnapshot {
 		EffectiveRoutingMode: c.effectiveRoutingModeSnapshot(),
 		TotalTools:           tools,
 		ExposedTools:         c.exposedToolsCountSnapshot(),
+		ClientTools:          c.clientToolCountSnapshot(),
 		TotalResources:       resources,
 		TotalPrompts:         prompts,
 		DataPlane:            c.dataPlane.Stats(),
@@ -671,7 +737,31 @@ func (c *Cell) Status() StatusSnapshot {
 			MaxHops:     c.cfg.Mesh.MaxHops,
 			PeerCount:   peerCount,
 		},
+		Access:     c.accessStatus(),
 		Organelles: orgs,
+	}
+}
+
+func (c *Cell) accessStatus() AccessStatus {
+	up := c.cfg.Upstream
+	hidden := 0
+	for _, e := range c.reg.AllTools() {
+		if !c.policy.Allowed(e.QualifiedName, e.Tool) {
+			hidden++
+		}
+	}
+	return AccessStatus{
+		Address:                     up.Address,
+		Loopback:                    membrane.IsLoopbackListenAddr(up.Address),
+		TokenRequired:               up.AuthToken != "",
+		AllowUnauthenticatedControl: up.AllowUnauthenticatedControl,
+		AllowedHosts:                slices.Clone(up.AllowedHosts),
+		AllowedOrigins:              slices.Clone(up.AllowedOrigins),
+		PolicyAllow:                 slices.Clone(c.cfg.Policy.Allow),
+		PolicyDeny:                  slices.Clone(c.cfg.Policy.Deny),
+		PolicyReadOnly:              c.cfg.Policy.ReadOnly,
+		HiddenByPolicy:              hidden,
+		MetaThreshold:               c.cfg.Routing.MetaThreshold,
 	}
 }
 
@@ -683,16 +773,76 @@ func (c *Cell) handleDiscoveryEvent(ev discovery.Event) {
 	)
 	switch ev.Type {
 	case discovery.EventAdded, discovery.EventUpdated:
+		before := c.getOrganelle(ev.Server.Name)
 		if err := c.attachServerWithSource(ev.Server, ev.Source); err != nil {
 			c.logger.Error("failed to attach discovered server",
 				"server", ev.Server.Name,
 				"source", ev.Source,
 				"err", err,
 			)
+			c.recordEvent(discoveryEventKind(ev.Source), ev.Server.Name, "not added: "+err.Error())
+			return
+		}
+		if after := c.getOrganelle(ev.Server.Name); after != nil && after != before {
+			c.recordEvent(discoveryEventKind(ev.Source), ev.Server.Name, c.discoveryEventText(ev))
 		}
 	case discovery.EventRemoved:
-		_ = c.detachServerWithSource(ev.Server.Name, ev.Source)
+		if c.getOrganelle(ev.Server.Name) != nil {
+			_ = c.detachServerWithSource(ev.Server.Name, ev.Source)
+			if c.getOrganelle(ev.Server.Name) == nil {
+				c.recordEvent(discoveryEventKind(ev.Source), ev.Server.Name, discoveryRemovedText(ev.Source))
+			}
+		}
 	}
+}
+
+func discoveryEventKind(source string) string {
+	switch source {
+	case "register-api":
+		return EventKindRegistered
+	case "mdns":
+		return EventKindPeer
+	case "static", "filewatch":
+		return EventKindConfig
+	}
+	return EventKindDiscovery
+}
+
+func (c *Cell) discoveryEventText(ev discovery.Event) string {
+	verb := "added"
+	if ev.Type == discovery.EventUpdated {
+		verb = "updated"
+	}
+	switch ev.Source {
+	case "register-api":
+		text := verb + " through the register API"
+		if exp, ok := c.pushProvider.ExpiresAt(ev.Server.Name); ok {
+			text += fmt.Sprintf(", lease %s", time.Until(exp).Round(time.Second))
+		}
+		return text
+	case "mdns":
+		if c.cfg.Mesh.Cluster != "" {
+			return verb + " over mDNS in cluster " + c.cfg.Mesh.Cluster
+		}
+		return verb + " over mDNS"
+	case "static":
+		return verb + " from the config file"
+	case "filewatch":
+		return verb + " after the config file changed"
+	}
+	return verb + " by " + ev.Source + " discovery"
+}
+
+func discoveryRemovedText(source string) string {
+	switch source {
+	case "register-api":
+		return "removed: unregistered or lease expired"
+	case "mdns":
+		return "removed: no longer announced over mDNS"
+	case "filewatch":
+		return "removed after the config file changed"
+	}
+	return "removed by " + source + " discovery"
 }
 
 func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources []*mcp.Resource, prompts []*mcp.Prompt) {

@@ -126,6 +126,7 @@ func (c *Cell) reconcileExposedTools() {
 			"catalog_tools", len(all),
 			"exposed_tools", len(c.exposedTools),
 		)
+		c.recordEvent(EventKindRouting, "", fmt.Sprintf("catalog has %d tools, switched from %s to %s mode", len(all), prevMode, effectiveMode))
 	}
 }
 
@@ -428,6 +429,28 @@ func (c *Cell) exposedToolsCountSnapshot() int {
 	c.exposureMu.Lock()
 	defer c.exposureMu.Unlock()
 	return len(c.exposedTools)
+}
+
+// clientToolCountSnapshot returns the size of the gateway's tools/list: exposed downstream
+// tools plus the gateway's own tools (cell__status, cell__ref_*, search/execute/bind).
+func (c *Cell) clientToolCountSnapshot() int {
+	n := 0
+	if c.cfg.Cell.ShouldExposeCellTools() {
+		n++
+	}
+	if c.cfg.DataPlane.IsEnabled() {
+		n += dataPlaneToolCount
+	}
+	c.exposureMu.Lock()
+	defer c.exposureMu.Unlock()
+	n += len(c.exposedTools)
+	if c.alwaysMetaRegistered {
+		n += 2 // search_tools, execute_tool
+	}
+	if c.metaToolsActive {
+		n++ // bind_tools
+	}
+	return n
 }
 
 func matchesAnyPattern(name string, patterns []string) bool {
