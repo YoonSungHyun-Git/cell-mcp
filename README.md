@@ -87,12 +87,12 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 ### Auto-Discovery
 - **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers.
 - **Docker Auto-Probe, `/events` Stream & WSL Support**: Subscribes to Docker Engine `/events` (`start`/`stop`/`die`) for immediate container discovery when connected over Unix socket/HTTP (falling back to polling on CLI backends). Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
-- **Self-Registration API**: `POST /api/v1/register` (remote `http`/`sse` only; `stdio` is blocked over HTTP to prevent RCE, with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens.
+- **Self-Registration API**: `POST /api/v1/register` (remote `http`/`sse` only; `stdio` is blocked over HTTP to prevent RCE, with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens. Requires `auth_token` (see [Security Defaults](#security-defaults)).
 - **File, Plugin Dir, and `mcp.json` Watchers**: Hot-reloads `cell.yaml`, watches drop-in manifests/binaries in plugin folders, and imports standard `{"mcpServers": {...}}` configs from Claude Desktop, Cursor, or VS Code.
 - **mDNS P2P Peering**: Pure-Go RFC 6762 `_cell-mcp._tcp.local.` announcer/browser. Uses `HMAC-SHA256` cluster proofs over multicast so raw bearer tokens are never broadcast, and enforces transitive `X-Cell-Hops` loop detection (`508 Loop Detected`).
 
 ### Transport Multiplexing, Observability & Web Dashboard
-- Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default and logs a warning if exposed on a non-loopback address without `auth_token`.
+- Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default. Binding to loopback alone does not stop web pages in your browser from reaching the gateway, so requests are also checked by Host and Origin (see [Security Defaults](#security-defaults)).
 - Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, zero-copy token savings, per-tool call/error/latency metrics, and `sessionStorage`-backed Bearer token auth.
 
 ### Context Optimization, Access Policy & Fault Isolation
@@ -100,6 +100,31 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 - **Zero-Copy Data Plane**: Built-in `cell__ref_inspect` (pagination/JSONPath/grep), `cell__ref_transform` (filter/sort/project/limit), `cell__ref_pipe` (JSON AST `$prev` chaining), and `cell__ref_list`. Supports recursive nested JSON Schema resolution (`anyOf`/`oneOf`), binary/`ImageContent` handles, and bounded spill-to-disk (`disk_spill_mb`, `max_disk_mb`) with background TTL cleanup.
 - **Tool Access Policy**: `policy.allow`, `policy.deny` glob rules (e.g. `*__delete_*`), and `policy.read_only` (`ReadOnlyHint` enforcement) applied consistently across `tools/list`, `search_tools`, `bind_tools`, direct calls, `execute_tool`, and `cell__ref_pipe`.
 - **Organelle Supervisors**: Each downstream server runs in its own goroutine with periodic `Ping` checks, a Circuit Breaker, and exponential-backoff restarts.
+
+---
+
+## Security Defaults
+
+These defaults changed in the security hardening release. Each item lists how to get the previous behavior back.
+
+| Change | Previous behavior | How to restore / migrate |
+|---|---|---|
+| `POST /api/v1/tools/call`, `POST /api/v1/register`, `DELETE /api/v1/register/{name}` return `403` when no `auth_token` is set. | Open without a token. | Set a token: `upstream.auth_token`, `-auth-token`, or the `CELL_AUTH_TOKEN` environment variable. To keep running without a token on a trusted machine, set `upstream.allow_unauthenticated_control: true` or pass `-allow-unauthenticated-control`. |
+| `POST /api/v1/tools/call` and `POST /api/v1/register` require `Content-Type: application/json` (otherwise `415`). | Any content type was accepted. | Send `Content-Type: application/json`. The dashboard already does. |
+| When bound to a loopback address, requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1` get `403`. | Any `Host` accepted. | List extra names in `upstream.allowed_hosts` (e.g. `["gw.internal"]`), or `["*"]` to disable the check. Non-loopback binds are not Host-pinned. |
+| Browser requests with an `Origin` header that does not match the gateway's own origin get `403` on every endpoint (including `/mcp` and `/sse`). | No Origin check. | Add trusted web origins to `upstream.allowed_origins` (e.g. `["https://my-ui.example"]`), or `["*"]` to disable the check. Clients that send no `Origin` (MCP SDKs, CLI tools, curl) are unaffected. |
+
+Example:
+
+```yaml
+upstream:
+  transport: "http"
+  address: "127.0.0.1:8080"
+  auth_token: "${CELL_AUTH_TOKEN}"
+  allowed_hosts: []                     # default: loopback names when bound to loopback
+  allowed_origins: []                   # default: same-origin only
+  allow_unauthenticated_control: false  # true restores the old open control API
+```
 
 ---
 

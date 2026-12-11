@@ -134,6 +134,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !controlAllowed(w, opts.Config) || !requireJSON(w, r) {
+			return
+		}
 		if opts.RegisterFunc == nil {
 			http.Error(w, "registration not enabled", http.StatusNotImplemented)
 			return
@@ -166,6 +169,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		}
 		if r.Method != http.MethodDelete {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !controlAllowed(w, opts.Config) {
 			return
 		}
 		if opts.UnregisterFunc == nil {
@@ -220,6 +226,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !controlAllowed(w, opts.Config) || !requireJSON(w, r) {
+			return
+		}
 		if opts.CallToolFunc == nil {
 			http.Error(w, "tool call not enabled", http.StatusNotImplemented)
 			return
@@ -241,7 +250,19 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 
-	return mux, nil
+	guard := newRequestGuard(opts.Config.Address, opts.Config.AllowedHosts, opts.Config.AllowedOrigins)
+	return guard.wrap(mux), nil
+}
+
+// controlAllowed reports whether state-changing control endpoints (tool execution and
+// server registration) may run. Without auth_token they are disabled unless the operator
+// explicitly opts in with allow_unauthenticated_control.
+func controlAllowed(w http.ResponseWriter, cfg config.UpstreamConfig) bool {
+	if cfg.AuthToken != "" || cfg.AllowUnauthenticatedControl {
+		return true
+	}
+	http.Error(w, "control API disabled: set upstream.auth_token (or -auth-token / CELL_AUTH_TOKEN), or opt in with upstream.allow_unauthenticated_control / -allow-unauthenticated-control", http.StatusForbidden)
+	return false
 }
 
 // ServeUpstream starts the configured upstream transport and blocks until ctx is cancelled

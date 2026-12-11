@@ -39,6 +39,8 @@ func main() {
 		addr          = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
 		endpoint      = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
 		logLevel      = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
+		authToken     = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
+		allowOpenCtl  = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
 		syncWait      = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
 		showVer       = flag.Bool("version", false, "Print version and exit")
 	)
@@ -77,6 +79,14 @@ func main() {
 	}
 	if *endpoint != "" {
 		cfg.Upstream.Endpoint = *endpoint
+	}
+	if *authToken != "" {
+		cfg.Upstream.AuthToken = *authToken
+	} else if cfg.Upstream.AuthToken == "" {
+		cfg.Upstream.AuthToken = strings.TrimSpace(os.Getenv("CELL_AUTH_TOKEN"))
+	}
+	if *allowOpenCtl {
+		cfg.Upstream.AllowUnauthenticatedControl = true
 	}
 	if *logLevel != "" {
 		cfg.Cell.LogLevel = *logLevel

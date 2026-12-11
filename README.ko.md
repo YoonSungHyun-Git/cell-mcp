@@ -87,12 +87,12 @@ sequenceDiagram
 ### 1. 자동 흡수 (Auto-Discovery)
 - **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, 같은 네트워크의 IPv4 `/24` 대역은 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다.
 - **Docker 무라벨 프로빙, `/events` 스트림 & WSL 지원**: Unix 소켓/HTTP 연결 시 Docker Engine `/events`(`start`/`stop`/`die`) 스트림을 구독해 컨테이너 기동·종료를 즉시 반영합니다(CLI 환경에서는 주기 폴링으로 자동 폴백). `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙하며(DB/SSH 등 인프라 포트는 스킵), Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔하고 `docker exec -i` 연결도 지원합니다.
-- **셀프 등록 API**: `POST /api/v1/register`(원격 `http`/`sse`만 허용, RCE 방지를 위해 `stdio` 차단, TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다.
+- **셀프 등록 API**: `POST /api/v1/register`(원격 `http`/`sse`만 허용, RCE 방지를 위해 `stdio` 차단, TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다. `auth_token`이 필요합니다([보안 기본값](#보안-기본값) 참고).
 - **파일 / 플러그인 / `mcp.json` 감시**: `cell.yaml` 핫리로드, 플러그인 폴더 내 매니페스트·실행 파일 감시, 기존 Claude/Cursor/VS Code의 `{"mcpServers": {...}}` JSON 자동 임포트를 지원합니다.
 - **mDNS P2P 군집화**: 외부 라이브러리 없이 RFC 6762 `_cell-mcp._tcp.local.` mDNS 광고/탐색을 구현했습니다. 공유 토큰 원문을 LAN에 노출하지 않고 `HMAC-SHA256` 증명으로 검증하며, `X-Cell-Hops` 헤더로 다중 홉 순환 루프(`508 Loop Detected`)를 막습니다.
 
 ### 2. 트랜스포트 멀티플렉싱, 관측성 & 내장 대시보드
-- 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. `-auto` 기본 바인딩은 `127.0.0.1:8080`이며, `auth_token` 없이 비루프백 주소에 바인딩하면 경고 로그를 남깁니다.
+- 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. `-auto` 기본 바인딩은 `127.0.0.1:8080`입니다. 루프백 바인딩만으로는 브라우저에서 연 웹페이지가 게이트웨이에 요청을 보내는 것을 막지 못하므로 Host·Origin 검사를 함께 적용합니다([보안 기본값](#보안-기본값) 참고).
 - 브라우저에서 `http://127.0.0.1:8080/` 을 열면 별도 프론트엔드 빌드 없이 흡수된 서버 상태, 출처, Circuit Breaker 상태, 도구 검색, 라이브 호출 테스트, Zero-Copy 절감 토큰 카운터, 도구별 호출 수·에러·응답시간 메트릭을 바로 볼 수 있고, `auth_token` 설정 시 `sessionStorage` 기반 Bearer 인증 바를 제공합니다.
 
 ### 3. 컨텍스트 최적화, 접근 제어 & 장애 격리
@@ -100,6 +100,31 @@ sequenceDiagram
 - **Zero-Copy Data Plane**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(JSON AST 기반 `$prev` 체이닝), `cell__ref_list`를 기본 제공합니다. 중첩 JSON Schema(`anyOf`/`oneOf` 포함) 재귀 타입 추론, `ImageContent` 바이너리 핸들화, 대용량 블롭 디스크 스필(`disk_spill_mb`, `max_disk_mb`) 및 주기적 TTL 자동 정리를 지원합니다.
 - **도구 접근 정책 (`policy`)**: `policy.allow`, `policy.deny` 글롭 패턴(예: `*__delete_*`)과 `policy.read_only`(`ReadOnlyHint` 강제)를 `tools/list`, `search_tools`, `bind_tools`, 직접 호출, `execute_tool`, `cell__ref_pipe` 전체 경로에 일관 적용합니다.
 - **Organelle 감독자**: 하위 서버마다 독립 고루틴, 주기적 `Ping`, `CircuitBreaker`, 지수 백오프 재시작을 적용해 특정 서버 장애가 전체 세션으로 번지지 않도록 격리합니다.
+
+---
+
+## 보안 기본값
+
+보안 강화 릴리스에서 아래 기본 동작이 바뀌었습니다. 항목마다 이전 동작으로 돌리는 방법을 함께 적었습니다.
+
+| 변경 | 이전 동작 | 복원 / 이전 방법 |
+|---|---|---|
+| `auth_token`이 없으면 `POST /api/v1/tools/call`, `POST /api/v1/register`, `DELETE /api/v1/register/{name}`이 `403`을 반환합니다. | 토큰 없이 열려 있었습니다. | 토큰을 설정합니다: `upstream.auth_token`, `-auth-token`, 또는 환경변수 `CELL_AUTH_TOKEN`. 신뢰할 수 있는 개인 PC에서 토큰 없이 계속 쓰려면 `upstream.allow_unauthenticated_control: true` 또는 `-allow-unauthenticated-control`을 지정합니다. |
+| `POST /api/v1/tools/call`, `POST /api/v1/register`는 `Content-Type: application/json`만 받습니다(그 외 `415`). | 아무 Content-Type이나 받았습니다. | `Content-Type: application/json`으로 보냅니다. 대시보드는 이미 그렇게 보냅니다. |
+| 루프백 주소에 바인딩한 경우 `Host` 헤더가 `localhost`, `127.0.0.1`, `::1`이 아니면 `403`을 반환합니다. | 모든 `Host`를 받았습니다. | 다른 이름은 `upstream.allowed_hosts`에 추가합니다(예: `["gw.internal"]`). `["*"]`이면 검사를 끕니다. 비루프백 바인딩에는 Host 제한이 없습니다. |
+| 브라우저 요청의 `Origin`이 게이트웨이 자신의 출처와 다르면 모든 엔드포인트(`/mcp`, `/sse` 포함)에서 `403`을 반환합니다. | Origin 검사가 없었습니다. | 신뢰하는 웹 출처를 `upstream.allowed_origins`에 추가합니다(예: `["https://my-ui.example"]`). `["*"]`이면 검사를 끕니다. `Origin`을 보내지 않는 클라이언트(MCP SDK, CLI, curl)는 영향이 없습니다. |
+
+예시:
+
+```yaml
+upstream:
+  transport: "http"
+  address: "127.0.0.1:8080"
+  auth_token: "${CELL_AUTH_TOKEN}"
+  allowed_hosts: []                     # 기본값: 루프백 바인딩이면 루프백 이름만 허용
+  allowed_origins: []                   # 기본값: 같은 출처만 허용
+  allow_unauthenticated_control: false  # true면 이전처럼 제어 API를 토큰 없이 엽니다
+```
 
 ---
 

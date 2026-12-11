@@ -166,6 +166,17 @@ type UpstreamConfig struct {
 	Address   string        `yaml:"address" json:"address"`
 	Endpoint  string        `yaml:"endpoint" json:"endpoint"`
 	AuthToken string        `yaml:"auth_token" json:"auth_token"`
+
+	// AllowedHosts restricts accepted HTTP Host header names (port ignored) to block DNS rebinding.
+	// Empty means: loopback names only when bound to a loopback address, no restriction otherwise.
+	// A single "*" disables the check.
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
+	// AllowedOrigins lists extra browser origins (scheme://host[:port]) allowed besides same-origin.
+	// A single "*" disables the check.
+	AllowedOrigins []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`
+	// AllowUnauthenticatedControl re-enables POST /api/v1/tools/call and /api/v1/register
+	// when auth_token is empty. They are disabled by default without a token.
+	AllowUnauthenticatedControl bool `yaml:"allow_unauthenticated_control,omitempty" json:"allow_unauthenticated_control,omitempty"`
 }
 
 // HealthConfig controls homeostasis: health checks, circuit breaking, and self-healing restarts.
