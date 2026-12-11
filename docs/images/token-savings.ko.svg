@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="320" viewBox="0 0 820 320" role="img" aria-label="토큰 절감: 도구 목록 24.9KB에서 4.8KB로, 3,000행 결과 530KB에서 1.5KB로">
+<style>text{font-family:"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",system-ui,sans-serif;fill:#1C1C1A} .m{fill:#5F5E59} .s{font-size:13px} .h{font-size:15px;font-weight:600} .v{font-size:13px} .p{font-size:24px;font-weight:600;fill:#2457C5}</style>
+<rect x="0.5" y="0.5" width="819" height="319" rx="8" fill="#FFFFFF" stroke="#E3E1DB"/>
+<text x="24" y="38" style="font-size:18px;font-weight:600">LLM이 읽어야 하는 양</text>
+<text x="24" y="78" class="h">클라이언트에 보내는 도구 목록 · 서버 11개, 도구 55개</text>
+<text x="24" y="107" class="s m">직접 연결</text>
+<rect x="120" y="95" width="340.0" height="16" rx="3" fill="#C9C6BE"/>
+<text x="470.0" y="108" class="v">도구 스키마 62개 · 24.9 KB · 약 6,200 토큰</text>
+<text x="24" y="139" class="s m">cell-mcp</text>
+<rect x="120" y="127" width="65.5" height="16" rx="3" fill="#2457C5"/>
+<text x="195.5" y="140" class="v">게이트웨이 도구 8개 · 4.8 KB · 약 1,200 토큰</text>
+<text x="796" y="78" text-anchor="end" class="p">−81%</text>
+<text x="24" y="186" class="h">도구 결과 한 번 · 3,000행 데이터셋</text>
+<text x="24" y="215" class="s m">직접 연결</text>
+<rect x="120" y="203" width="340.0" height="16" rx="3" fill="#C9C6BE"/>
+<text x="470.0" y="216" class="v">전체 JSON · 530 KB · 약 132,500 토큰</text>
+<text x="24" y="247" class="s m">cell-mcp</text>
+<rect x="120" y="235" width="3.0" height="16" rx="3" fill="#2457C5"/>
+<text x="133.0" y="248" class="v">핸들 카드 · 1.5 KB · 약 360 토큰</text>
+<text x="796" y="186" text-anchor="end" class="p">−99.7%</text>
+<text x="24" y="286" class="s m">저장소의 mock-mcp 서버로 측정했고, 토큰은 4바이트당 1개로 추정했습니다. 스키마가 큰 실제 서버일수록 더 많이 줄어듭니다.</text></svg>

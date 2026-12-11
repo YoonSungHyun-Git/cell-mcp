@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="320" viewBox="0 0 820 320" role="img" aria-label="Token savings: tool list 24.9 KB to 4.8 KB; a 3,000-row result 530 KB to 1.5 KB">
+<style>text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#1C1C1A} .m{fill:#5F5E59} .s{font-size:13px} .h{font-size:15px;font-weight:600} .v{font-size:13px} .p{font-size:24px;font-weight:600;fill:#2457C5}</style>
+<rect x="0.5" y="0.5" width="819" height="319" rx="8" fill="#FFFFFF" stroke="#E3E1DB"/>
+<text x="24" y="38" style="font-size:18px;font-weight:600">What the LLM has to read</text>
+<text x="24" y="78" class="h">Tool list sent to clients · 11 servers, 55 tools</text>
+<text x="24" y="107" class="s m">Direct</text>
+<rect x="120" y="95" width="340.0" height="16" rx="3" fill="#C9C6BE"/>
+<text x="470.0" y="108" class="v">62 tool schemas · 24.9 KB · ≈ 6,200 tokens</text>
+<text x="24" y="139" class="s m">cell-mcp</text>
+<rect x="120" y="127" width="65.5" height="16" rx="3" fill="#2457C5"/>
+<text x="195.5" y="140" class="v">8 gateway tools · 4.8 KB · ≈ 1,200 tokens</text>
+<text x="796" y="78" text-anchor="end" class="p">−81%</text>
+<text x="24" y="186" class="h">One tool result · a 3,000-row dataset</text>
+<text x="24" y="215" class="s m">Direct</text>
+<rect x="120" y="203" width="340.0" height="16" rx="3" fill="#C9C6BE"/>
+<text x="470.0" y="216" class="v">Full JSON · 530 KB · ≈ 132,500 tokens</text>
+<text x="24" y="247" class="s m">cell-mcp</text>
+<rect x="120" y="235" width="3.0" height="16" rx="3" fill="#2457C5"/>
+<text x="133.0" y="248" class="v">Handle card · 1.5 KB · ≈ 360 tokens</text>
+<text x="796" y="186" text-anchor="end" class="p">−99.7%</text>
+<text x="24" y="286" class="s m">Measured with the bundled mock-mcp servers; tokens estimated at 4 bytes each. Servers with larger schemas save more.</text></svg>
