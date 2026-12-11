@@ -299,13 +299,13 @@ func (c *Cell) registerDataPlaneTools() {
 	c.server.AddTool(
 		&mcp.Tool{
 			Name:        "cell__ref_list",
-			Description: "List active Zero-Copy Data Plane handles and live token-savings telemetry.",
+			Description: "List this session's active Zero-Copy Data Plane handles and its usage against the shared limits.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			ctx = c.withDataOwner(ctx, req)
 			raw, _ := json.MarshalIndent(map[string]any{
-				"stats":   c.dataPlane.Stats(),
+				"stats":   c.store(ctx).ViewStats(),
 				"handles": c.store(ctx).List(),
 			}, "", "  ")
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
