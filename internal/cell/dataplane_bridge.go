@@ -21,9 +21,15 @@ type dataOwnerKey struct{}
 // sessionOwners assigns a stable, unguessable owner key to each upstream client session.
 // Streamable HTTP sessions have an ID; stdio and legacy SSE sessions do not, so those are
 // keyed by a weak pointer to the session object (which does not keep it alive).
+//
+// At most maxTrackedSessionOwners connections are tracked. When the table is full, entries
+// for collected sessions are dropped first; if it is still full, the oldest live connections
+// are forgotten. A forgotten connection gets a new owner key on its next call, so its earlier
+// handles become unreachable and expire with the Data Plane TTL.
 type sessionOwners struct {
-	mu sync.Mutex
-	m  map[weak.Pointer[mcp.ServerSession]]string
+	mu    sync.Mutex
+	m     map[weak.Pointer[mcp.ServerSession]]string
+	order []weak.Pointer[mcp.ServerSession] // insertion order, oldest first
 }
 
 const maxTrackedSessionOwners = 1024
@@ -32,7 +38,10 @@ func (s *sessionOwners) ownerFor(ss *mcp.ServerSession) string {
 	if id := ss.ID(); id != "" {
 		return "session:" + id
 	}
-	wp := weak.Make(ss)
+	return s.ownerForWeak(weak.Make(ss))
+}
+
+func (s *sessionOwners) ownerForWeak(wp weak.Pointer[mcp.ServerSession]) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.m == nil {
@@ -42,17 +51,42 @@ func (s *sessionOwners) ownerFor(ss *mcp.ServerSession) string {
 		return owner
 	}
 	if len(s.m) >= maxTrackedSessionOwners {
-		for k := range s.m {
-			if k.Value() == nil {
-				delete(s.m, k)
-			}
-		}
+		s.pruneLocked()
 	}
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	owner := "conn:" + hex.EncodeToString(b[:])
 	s.m[wp] = owner
+	s.order = append(s.order, wp)
 	return owner
+}
+
+// pruneLocked makes room for one more entry, keeping len(s.m) below maxTrackedSessionOwners.
+func (s *sessionOwners) pruneLocked() {
+	kept := s.order[:0]
+	for _, k := range s.order {
+		if k.Value() == nil {
+			delete(s.m, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(s.order[len(kept):])
+	s.order = kept
+	if excess := len(s.order) - maxTrackedSessionOwners + 1; excess > 0 {
+		for _, k := range s.order[:excess] {
+			delete(s.m, k)
+		}
+		n := copy(s.order, s.order[excess:])
+		clear(s.order[n:])
+		s.order = s.order[:n]
+	}
+}
+
+func (s *sessionOwners) tracked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.m)
 }
 
 // withDataOwner binds the Zero-Copy handle owner (the upstream client session) to ctx,
