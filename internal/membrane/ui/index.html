@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Cell-MCP Auto-Absorption Gateway</title>
+<style>
+/*@CELL_CSS@*/
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot"></span> Cell-MCP Network Gateway <span id="cellMeta" class="muted"></span></h1>
+  <div class="endpoints">
+    <span>Streamable HTTP: <code id="epMCP"></code></span>
+    <span>Legacy SSE: <code id="epSSE"></code></span>
+    <span>Register API: <code>POST /api/v1/register</code></span>
+    <button id="btnAuth" style="padding:3px 8px;">Auth</button>
+  </div>
+</header>
+<div id="authBar" style="display:none; padding:10px 24px; background:#141e36; border-bottom:1px solid var(--border); gap:8px; align-items:center; flex-wrap:wrap;">
+  <span class="muted">Bearer Token (required when auth_token is set):</span>
+  <input id="authInput" type="password" placeholder="Paste bearer token..." style="min-width:240px;" />
+  <button id="btnSaveToken">Save</button>
+  <button id="btnClearToken" class="danger">Clear</button>
+  <span id="authMsg" class="muted"></span>
+</div>
+<main>
+  <section class="stats">
+    <div class="stat"><div class="label">Absorbed Servers</div><div class="val" id="stServers">-</div><div class="sub" id="stPeers">-</div></div>
+    <div class="stat"><div class="label">Merged Tools</div><div class="val" id="stTools">-</div><div class="sub" id="stExposed">-</div></div>
+    <div class="stat"><div class="label">Routing Mode</div><div class="val" id="stMode">-</div><div class="sub" id="stCluster">-</div></div>
+    <div class="stat"><div class="label">Zero-Copy Tokens Saved</div><div class="val" id="stTokensSaved" style="color:var(--ok)">0</div><div class="sub" id="stDataPlane">-</div></div>
+    <div class="stat"><div class="label">Resources / Prompts</div><div class="val" id="stRes">-</div><div class="sub" id="stUptime">-</div></div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>Absorbed MCP Servers <span class="muted">Auto-refresh 3s</span></h2>
+      <div class="row">
+        <input id="regName" placeholder="Server name (e.g. weather)" />
+        <input id="regURL" placeholder="http://192.168.1.50:8081/mcp" />
+        <select id="regTransport"><option value="http">http</option><option value="sse">sse</option></select>
+        <button id="btnRegister">+ Absorb</button>
+      </div>
+      <table>
+        <thead><tr><th>Server</th><th>Source</th><th>State</th><th>Tools</th><th>Breaker</th><th></th></tr></thead>
+        <tbody id="serversBody"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Unified Tool Catalog &amp; Live Tester</h2>
+      <div class="row">
+        <input id="toolQuery" placeholder="Search tools by intent or keyword (BM25 + N-gram)..." />
+        <button id="btnSearch">Search</button>
+      </div>
+      <div class="tool-list" id="toolList"></div>
+      <div id="tester" style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px; display:none;">
+        <div class="row">
+          <strong id="selTool" style="font-family:monospace; color:var(--accent);"></strong>
+          <button id="btnInvoke">Run Tool</button>
+        </div>
+        <textarea id="toolArgs" rows="3" style="width:100%; font-family:monospace; font-size:12px;">{}</textarea>
+        <pre id="toolOut">Ready.</pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:16px;">
+    <h2>Tool Call Metrics &amp; Recent Errors <span id="stMetricsSummary" class="muted">0 calls · 0 errors</span></h2>
+    <table>
+      <thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Avg / Max Latency</th><th>Last Error</th></tr></thead>
+      <tbody id="metricsBody"><tr><td colspan="5" class="muted">No tool invocations recorded yet.</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script>
+/*@CELL_JS@*/
+</script>
+</body>
+</html>
