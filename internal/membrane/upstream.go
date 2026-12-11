@@ -23,6 +23,9 @@ import (
 // another (equally or more trusted) discovery source.
 var ErrConflict = errors.New("server name conflict")
 
+// ErrNotWaiting marks retry requests for a server that is not waiting to reconnect.
+var ErrNotWaiting = errors.New("server is not waiting to reconnect")
+
 // UpstreamOptions configures the upstream Cell Membrane listener and gateway control plane.
 type UpstreamOptions struct {
 	Config          config.UpstreamConfig
@@ -33,6 +36,7 @@ type UpstreamOptions struct {
 	HistoryFunc     func(window time.Duration) any
 	RegisterFunc    func(srv config.ServerConfig, ttl time.Duration) error
 	UnregisterFunc  func(name string) error
+	RetryFunc       func(name string) error
 	SearchToolsFunc func(ctx context.Context, query string, limit int) any
 	CallToolFunc    func(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error)
 	OnListen        func(boundAddr string)
@@ -237,6 +241,33 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			"status": "unregistered",
 			"name":   name,
 		})
+	})
+
+	// Reconnect a server now instead of waiting out its backoff: POST /api/v1/servers/{name}/retry
+	mux.HandleFunc("POST /api/v1/servers/{name}/retry", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !controlAllowed(w, opts.Config) || !requireJSON(w, r) {
+			return
+		}
+		if opts.RetryFunc == nil {
+			http.Error(w, "retry not enabled", http.StatusNotImplemented)
+			return
+		}
+		name := r.PathValue("name")
+		if err := opts.RetryFunc(name); err != nil {
+			status := http.StatusNotFound
+			if errors.Is(err, ErrNotWaiting) {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "retrying", "name": name})
 	})
 
 	// Unified Tool Catalog Search API (powers Dashboard & external inspectors).

@@ -40,6 +40,7 @@ type OrganelleStatus struct {
 	Restarts      int                  `json:"restarts"`
 	LastError     string               `json:"last_error,omitempty"`
 	LastSyncedAt  time.Time            `json:"last_synced_at,omitempty"`
+	NextRetryAt   *time.Time           `json:"next_retry_at,omitempty"`
 	Breaker       health.BreakerStats  `json:"breaker"`
 }
 
@@ -80,6 +81,8 @@ type Organelle struct {
 
 	refreshCh   chan struct{}
 	reconnectCh chan struct{}
+	retryCh     chan struct{}
+	nextRetryAt time.Time
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -121,6 +124,7 @@ func newOrganelle(
 		state:       StateConnecting,
 		refreshCh:   make(chan struct{}, 1),
 		reconnectCh: make(chan struct{}, 1),
+		retryCh:     make(chan struct{}, 1),
 	}
 }
 
@@ -146,7 +150,7 @@ func (o *Organelle) Stop() {
 func (o *Organelle) Status() OrganelleStatus {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	return OrganelleStatus{
+	st := OrganelleStatus{
 		Name:          o.cfg.Name,
 		Source:        o.source,
 		Transport:     o.cfg.Transport,
@@ -160,6 +164,11 @@ func (o *Organelle) Status() OrganelleStatus {
 		LastSyncedAt:  o.lastSyncedAt,
 		Breaker:       o.breaker.Stats(),
 	}
+	if !o.nextRetryAt.IsZero() {
+		t := o.nextRetryAt
+		st.NextRetryAt = &t
+	}
+	return st
 }
 
 // CallTool routes a tool invocation to the downstream MCP server through the CircuitBreaker.
@@ -286,7 +295,7 @@ func (o *Organelle) supervise(ctx context.Context) {
 			delay := o.backoff.Next(attempt)
 			attempt++
 			o.incrementRestarts()
-			if !sleepContext(ctx, delay) {
+			if !o.waitRetry(ctx, delay) {
 				return
 			}
 			continue
@@ -301,7 +310,7 @@ func (o *Organelle) supervise(ctx context.Context) {
 			o.logger.Warn("initial capability sync failed; reconnecting", "err", err)
 			o.teardownSession(session, sessionCancel, err.Error())
 			o.incrementRestarts()
-			if !sleepContext(ctx, o.backoff.Next(attempt)) {
+			if !o.waitRetry(ctx, o.backoff.Next(attempt)) {
 				return
 			}
 			attempt++
@@ -338,7 +347,7 @@ func (o *Organelle) supervise(ctx context.Context) {
 			"reason", reason,
 			"retry_in", delay,
 		)
-		if !sleepContext(ctx, delay) {
+		if !o.waitRetry(ctx, delay) {
 			return
 		}
 	}
@@ -596,7 +605,30 @@ func (o *Organelle) callTimeout() time.Duration {
 	return o.healthCfg.CallTimeout
 }
 
-func sleepContext(ctx context.Context, d time.Duration) bool {
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// waitRetry sleeps for the backoff delay before the next reconnect attempt. It returns
+// early when RetryNow is called, and false only when ctx is cancelled.
+func (o *Organelle) waitRetry(ctx context.Context, d time.Duration) bool {
+	// Drop a retry request that arrived while the server was connected.
+	select {
+	case <-o.retryCh:
+	default:
+	}
+	o.mu.Lock()
+	o.nextRetryAt = time.Now().Add(d)
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.nextRetryAt = time.Time{}
+		o.mu.Unlock()
+	}()
+
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -604,12 +636,24 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-t.C:
 		return true
+	case <-o.retryCh:
+		o.logger.Info("reconnect requested; skipping remaining backoff")
+		return true
 	}
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
+// RetryNow asks the supervisor to skip the rest of its current backoff and reconnect.
+// It reports whether the organelle was waiting to reconnect.
+func (o *Organelle) RetryNow() bool {
+	o.mu.RLock()
+	waiting := !o.nextRetryAt.IsZero()
+	o.mu.RUnlock()
+	if !waiting {
+		return false
 	}
-	return b
+	select {
+	case o.retryCh <- struct{}{}:
+	default:
+	}
+	return true
 }

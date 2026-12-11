@@ -154,7 +154,7 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		exposedTools:     make(map[string]*mcp.Tool),
 		metrics:          newToolMetrics(),
 		history:          newMetricsHistory(defaultHistoryInterval, defaultHistoryCapacity),
-		policy:          newToolPolicy(cfg.Policy),
+		policy:           newToolPolicy(cfg.Policy),
 		startedAt:        time.Now(),
 	}
 	for _, opt := range opts {
@@ -426,6 +426,26 @@ func (c *Cell) UnregisterServer(name string) error {
 	return c.DetachServer(name)
 }
 
+// RetryServer skips the remaining reconnect backoff of a server that is waiting to
+// reconnect. It returns ErrNotWaiting when the server is connected or connecting.
+func (c *Cell) RetryServer(name string) error {
+	org := c.getOrganelle(name)
+	if org == nil {
+		return fmt.Errorf("server %q not found", name)
+	}
+	if !org.RetryNow() {
+		return membrane.ErrNotWaiting
+	}
+	return nil
+}
+
+func toolTitle(t *mcp.Tool) string {
+	if t.Annotations != nil && t.Annotations.Title != "" {
+		return t.Annotations.Title
+	}
+	return t.Title
+}
+
 // SearchToolsSnapshot returns a JSON-serializable tool search result for the gateway UI/REST API.
 func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int) any {
 	ranked := c.reg.RankTools(ctx, query, "", limit)
@@ -435,6 +455,8 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 		Description string  `json:"description"`
 		Score       float64 `json:"score"`
 		InputSchema any     `json:"input_schema,omitempty"`
+		ReadOnly    bool    `json:"read_only"`
+		Title       string  `json:"title,omitempty"`
 	}
 	out := make([]item, 0, len(ranked))
 	for _, r := range ranked {
@@ -447,6 +469,8 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 			Description: r.Entry.Tool.Description,
 			Score:       r.Score,
 			InputSchema: r.Entry.Tool.InputSchema,
+			ReadOnly:    r.Entry.Tool.Annotations != nil && r.Entry.Tool.Annotations.ReadOnlyHint,
+			Title:       toolTitle(r.Entry.Tool),
 		})
 	}
 	return map[string]any{"tools": out}
@@ -471,8 +495,9 @@ func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
 		Server:          c.server,
 		StatusFunc:      func() any { return c.Status() },
 		HistoryFunc:     func(window time.Duration) any { return c.MetricsHistory(window) },
-		RegisterFunc:   c.RegisterServer,
+		RegisterFunc:    c.RegisterServer,
 		UnregisterFunc:  c.UnregisterServer,
+		RetryFunc:       c.RetryServer,
 		SearchToolsFunc: c.SearchToolsSnapshot,
 		CallToolFunc:    c.InvokeTool,
 		OnListen: func(boundAddr string) {
