@@ -85,11 +85,11 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 ## Features
 
 ### Auto-Discovery
-- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers.
+- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and, with `-auto-lan`, local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers.
 - **Docker Auto-Probe, `/events` Stream & WSL Support**: Subscribes to Docker Engine `/events` (`start`/`stop`/`die`) for immediate container discovery when connected over Unix socket/HTTP (falling back to polling on CLI backends). Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
 - **Self-Registration API**: `POST /api/v1/register` (remote `http`/`sse` only; `stdio` is blocked over HTTP to prevent RCE, with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens. Requires `auth_token` (see [Security Defaults](#security-defaults)).
 - **File, Plugin Dir, and `mcp.json` Watchers**: Hot-reloads `cell.yaml`, watches drop-in manifests/binaries in plugin folders, and imports standard `{"mcpServers": {...}}` configs from Claude Desktop, Cursor, or VS Code.
-- **mDNS P2P Peering**: Pure-Go RFC 6762 `_cell-mcp._tcp.local.` announcer/browser. Uses `HMAC-SHA256` cluster proofs over multicast so raw bearer tokens are never broadcast, and enforces transitive `X-Cell-Hops` loop detection (`508 Loop Detected`).
+- **mDNS P2P Peering** (`-mdns`, requires a mesh token): Pure-Go RFC 6762 `_cell-mcp._tcp.local.` announcer/browser. Each announcement carries a timestamped `HMAC-SHA256` proof over the peer's address and metadata, so raw bearer tokens are never broadcast, and transitive `X-Cell-Hops` loop detection (`508 Loop Detected`) is enforced.
 
 ### Transport Multiplexing, Observability & Web Dashboard
 - Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default. Binding to loopback alone does not stop web pages in your browser from reaching the gateway, so requests are also checked by Host and Origin (see [Security Defaults](#security-defaults)).
@@ -112,6 +112,11 @@ These defaults changed in the security hardening release. Each item lists how to
 | `POST /api/v1/tools/call`, `POST /api/v1/register`, `DELETE /api/v1/register/{name}` return `403` when no `auth_token` is set. | Open without a token. | Set a token: `upstream.auth_token`, `-auth-token`, or the `CELL_AUTH_TOKEN` environment variable. To keep running without a token on a trusted machine, set `upstream.allow_unauthenticated_control: true` or pass `-allow-unauthenticated-control`. |
 | `POST /api/v1/tools/call` and `POST /api/v1/register` require `Content-Type: application/json` (otherwise `415`). | Any content type was accepted. | Send `Content-Type: application/json`. The dashboard already does. |
 | When bound to a loopback address, requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1` get `403`. | Any `Host` accepted. | List extra names in `upstream.allowed_hosts` (e.g. `["gw.internal"]`), or `["*"]` to disable the check. Non-loopback binds are not Host-pinned. |
+| HTTP/SSE bound to a non-loopback address (e.g. `0.0.0.0`) without `auth_token` refuses to start. | Started with a warning log. | Set a token (`upstream.auth_token`, `-auth-token`, or `CELL_AUTH_TOKEN`). To run without one anyway, set `upstream.insecure_no_auth: true` or pass `-insecure-no-auth`. |
+| `-auto` scans Docker and `127.0.0.1` only. It no longer turns on LAN `/24` scanning or mesh/mDNS peering. | `-auto` also enabled LAN scanning, mesh and mDNS. | Add `-auto-lan` for LAN scanning and `-mdns -mesh-token <secret>` for mDNS peering. |
+| mDNS peering requires `mesh.auth_token` (or `upstream.auth_token`, which it inherits). | Without a token, any announcement on the LAN was accepted. | Set a shared token on every node. To accept unauthenticated peers anyway, set `mesh.insecure_no_auth: true` or pass `-insecure-no-auth`. |
+| mDNS announcements use a new signed format that includes a timestamp; peers reject announcements more than 2 minutes off their clock. | Proof covered only cell ID, cluster and port. | Upgrade all mesh nodes together and keep their clocks in sync (NTP). Older and newer nodes do not see each other over mDNS. Explicit `mesh.peers` entries are unaffected. |
+| The Docker image still runs `-auto -addr 0.0.0.0:8080`, so it now needs a token. | Started without a token. | Pass `-e CELL_AUTH_TOKEN=<secret>` (see [Docker](#docker)). |
 | Browser requests with an `Origin` header that does not match the gateway's own origin get `403` on every endpoint (including `/mcp` and `/sse`). | No Origin check. | Add trusted web origins to `upstream.allowed_origins` (e.g. `["https://my-ui.example"]`), or `["*"]` to disable the check. Clients that send no `Origin` (MCP SDKs, CLI tools, curl) are unaffected. |
 
 Example:
@@ -124,6 +129,10 @@ upstream:
   allowed_hosts: []                     # default: loopback names when bound to loopback
   allowed_origins: []                   # default: same-origin only
   allow_unauthenticated_control: false  # true restores the old open control API
+  insecure_no_auth: false               # true allows a non-loopback bind without auth_token
+mesh:
+  auth_token: "${CELL_MESH_TOKEN}"      # required for mdns.enabled
+  insecure_no_auth: false               # true accepts unauthenticated mDNS peers
 ```
 
 ---
@@ -172,14 +181,19 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 
 ```bash
 docker build -t cell-mcp .
-docker run --rm -p 8080:8080 cell-mcp
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 ```
+
+The container listens on `0.0.0.0:8080`, so it refuses to start without `CELL_AUTH_TOKEN`. Clients then send `Authorization: Bearer change-me`.
 
 ### Zero-Config Auto-Absorption Gateway
 
 ```bash
-# Scan localhost + LAN + Docker and serve /mcp, /sse, and Web UI at http://127.0.0.1:8080/
+# Scan localhost + Docker and serve /mcp, /sse, and Web UI at http://127.0.0.1:8080/
 ./bin/cell-mcp -auto
+
+# Also scan local /24 LAN subnets and peer with other cells over mDNS (shared token required)
+./bin/cell-mcp -auto -auto-lan -mdns -mesh-token "$CELL_MESH_TOKEN"
 
 # On Windows, also scan native WSL2 Docker containers
 ./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu

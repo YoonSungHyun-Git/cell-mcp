@@ -313,7 +313,7 @@ func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
 			"endpoint", opts.Config.Endpoint,
 		)
 		if opts.Config.AuthToken == "" && isNonLoopbackAddr(ln.Addr().String()) {
-			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token; set upstream.auth_token or -mesh-token for network deployments",
+			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token (insecure_no_auth is set); anyone who can reach this address can use the gateway",
 				"addr", ln.Addr().String(),
 			)
 		}

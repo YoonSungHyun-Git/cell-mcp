@@ -85,11 +85,11 @@ sequenceDiagram
 ## 주요 기능
 
 ### 1. 자동 흡수 (Auto-Discovery)
-- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, 같은 네트워크의 IPv4 `/24` 대역은 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다.
+- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, `-auto-lan`을 지정하면 같은 네트워크의 IPv4 `/24` 대역도 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다.
 - **Docker 무라벨 프로빙, `/events` 스트림 & WSL 지원**: Unix 소켓/HTTP 연결 시 Docker Engine `/events`(`start`/`stop`/`die`) 스트림을 구독해 컨테이너 기동·종료를 즉시 반영합니다(CLI 환경에서는 주기 폴링으로 자동 폴백). `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙하며(DB/SSH 등 인프라 포트는 스킵), Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔하고 `docker exec -i` 연결도 지원합니다.
 - **셀프 등록 API**: `POST /api/v1/register`(원격 `http`/`sse`만 허용, RCE 방지를 위해 `stdio` 차단, TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다. `auth_token`이 필요합니다([보안 기본값](#보안-기본값) 참고).
 - **파일 / 플러그인 / `mcp.json` 감시**: `cell.yaml` 핫리로드, 플러그인 폴더 내 매니페스트·실행 파일 감시, 기존 Claude/Cursor/VS Code의 `{"mcpServers": {...}}` JSON 자동 임포트를 지원합니다.
-- **mDNS P2P 군집화**: 외부 라이브러리 없이 RFC 6762 `_cell-mcp._tcp.local.` mDNS 광고/탐색을 구현했습니다. 공유 토큰 원문을 LAN에 노출하지 않고 `HMAC-SHA256` 증명으로 검증하며, `X-Cell-Hops` 헤더로 다중 홉 순환 루프(`508 Loop Detected`)를 막습니다.
+- **mDNS P2P 군집화** (`-mdns`, 메시 토큰 필요): 외부 라이브러리 없이 RFC 6762 `_cell-mcp._tcp.local.` mDNS 광고/탐색을 구현했습니다. 공지마다 피어 주소와 메타데이터, 시각을 포함한 `HMAC-SHA256` 증명을 붙여 공유 토큰 원문을 LAN에 노출하지 않고 검증하며, `X-Cell-Hops` 헤더로 다중 홉 순환 루프(`508 Loop Detected`)를 막습니다.
 
 ### 2. 트랜스포트 멀티플렉싱, 관측성 & 내장 대시보드
 - 단일 HTTP 포트에서 **Streamable HTTP (`/mcp`)** 와 **Legacy SSE (`/sse`)** 를 동시에 서빙합니다. `-auto` 기본 바인딩은 `127.0.0.1:8080`입니다. 루프백 바인딩만으로는 브라우저에서 연 웹페이지가 게이트웨이에 요청을 보내는 것을 막지 못하므로 Host·Origin 검사를 함께 적용합니다([보안 기본값](#보안-기본값) 참고).
@@ -112,6 +112,11 @@ sequenceDiagram
 | `auth_token`이 없으면 `POST /api/v1/tools/call`, `POST /api/v1/register`, `DELETE /api/v1/register/{name}`이 `403`을 반환합니다. | 토큰 없이 열려 있었습니다. | 토큰을 설정합니다: `upstream.auth_token`, `-auth-token`, 또는 환경변수 `CELL_AUTH_TOKEN`. 신뢰할 수 있는 개인 PC에서 토큰 없이 계속 쓰려면 `upstream.allow_unauthenticated_control: true` 또는 `-allow-unauthenticated-control`을 지정합니다. |
 | `POST /api/v1/tools/call`, `POST /api/v1/register`는 `Content-Type: application/json`만 받습니다(그 외 `415`). | 아무 Content-Type이나 받았습니다. | `Content-Type: application/json`으로 보냅니다. 대시보드는 이미 그렇게 보냅니다. |
 | 루프백 주소에 바인딩한 경우 `Host` 헤더가 `localhost`, `127.0.0.1`, `::1`이 아니면 `403`을 반환합니다. | 모든 `Host`를 받았습니다. | 다른 이름은 `upstream.allowed_hosts`에 추가합니다(예: `["gw.internal"]`). `["*"]`이면 검사를 끕니다. 비루프백 바인딩에는 Host 제한이 없습니다. |
+| `auth_token` 없이 HTTP/SSE를 비루프백 주소(예: `0.0.0.0`)에 바인딩하면 기동을 거부합니다. | 경고 로그만 남기고 기동했습니다. | 토큰을 설정합니다(`upstream.auth_token`, `-auth-token`, `CELL_AUTH_TOKEN`). 그래도 토큰 없이 실행하려면 `upstream.insecure_no_auth: true` 또는 `-insecure-no-auth`를 지정합니다. |
+| `-auto`는 Docker와 `127.0.0.1`만 스캔합니다. LAN `/24` 스캔과 mesh/mDNS 피어링은 더 이상 켜지 않습니다. | `-auto`가 LAN 스캔, mesh, mDNS를 함께 켰습니다. | LAN 스캔은 `-auto-lan`, mDNS 피어링은 `-mdns -mesh-token <secret>`을 추가합니다. |
+| mDNS 피어링에는 `mesh.auth_token`(또는 이를 물려받는 `upstream.auth_token`)이 필요합니다. | 토큰이 없으면 LAN의 모든 공지를 받아들였습니다. | 모든 노드에 같은 토큰을 설정합니다. 인증 없는 피어를 그래도 받으려면 `mesh.insecure_no_auth: true` 또는 `-insecure-no-auth`를 지정합니다. |
+| mDNS 공지가 시각을 포함한 새 서명 형식을 씁니다. 수신 측 시계와 2분 넘게 차이 나는 공지는 거부합니다. | 증명이 셀 ID, 클러스터, 포트만 다뤘습니다. | 메시 노드를 한꺼번에 업그레이드하고 시계를 맞춥니다(NTP). 이전 버전과 새 버전 노드는 mDNS로 서로를 찾지 못합니다. `mesh.peers`에 직접 적은 피어는 영향이 없습니다. |
+| Docker 이미지는 여전히 `-auto -addr 0.0.0.0:8080`으로 실행되므로 이제 토큰이 필요합니다. | 토큰 없이 기동했습니다. | `-e CELL_AUTH_TOKEN=<secret>`을 넘깁니다([Docker 실행](#docker-실행) 참고). |
 | 브라우저 요청의 `Origin`이 게이트웨이 자신의 출처와 다르면 모든 엔드포인트(`/mcp`, `/sse` 포함)에서 `403`을 반환합니다. | Origin 검사가 없었습니다. | 신뢰하는 웹 출처를 `upstream.allowed_origins`에 추가합니다(예: `["https://my-ui.example"]`). `["*"]`이면 검사를 끕니다. `Origin`을 보내지 않는 클라이언트(MCP SDK, CLI, curl)는 영향이 없습니다. |
 
 예시:
@@ -124,6 +129,10 @@ upstream:
   allowed_hosts: []                     # 기본값: 루프백 바인딩이면 루프백 이름만 허용
   allowed_origins: []                   # 기본값: 같은 출처만 허용
   allow_unauthenticated_control: false  # true면 이전처럼 제어 API를 토큰 없이 엽니다
+  insecure_no_auth: false               # true면 auth_token 없이 비루프백 바인딩을 허용합니다
+mesh:
+  auth_token: "${CELL_MESH_TOKEN}"      # mdns.enabled 사용 시 필수
+  insecure_no_auth: false               # true면 인증 없는 mDNS 피어를 받아들입니다
 ```
 
 ---
@@ -172,14 +181,19 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 
 ```bash
 docker build -t cell-mcp .
-docker run --rm -p 8080:8080 cell-mcp
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 ```
+
+컨테이너는 `0.0.0.0:8080`에서 수신하므로 `CELL_AUTH_TOKEN` 없이는 기동하지 않습니다. 클라이언트는 `Authorization: Bearer change-me`를 보냅니다.
 
 ### 무설정 자동 흡수 게이트웨이로 실행
 
 ```bash
-# 로컬 + LAN + Docker 자동 흡수 + 웹 대시보드 (기본 바인딩: http://127.0.0.1:8080/)
+# 로컬 + Docker 자동 흡수 + 웹 대시보드 (기본 바인딩: http://127.0.0.1:8080/)
 ./bin/cell-mcp -auto
+
+# 같은 네트워크 /24 대역 스캔과 mDNS 피어링까지 사용 (공유 토큰 필요)
+./bin/cell-mcp -auto -auto-lan -mdns -mesh-token "$CELL_MESH_TOKEN"
 
 # Windows에서 WSL 내부 Docker까지 함께 스캔
 ./bin/cell-mcp.exe -auto -docker-host wsl://Ubuntu

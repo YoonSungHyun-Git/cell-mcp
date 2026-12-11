@@ -20,7 +20,7 @@ var version = "1.2.0-zerocopy"
 func main() {
 	var (
 		configPath     = flag.String("config", "", "Path to cell YAML/JSON configuration file")
-		autoMode       = flag.Bool("auto", false, "Zero-config network gateway mode (auto-absorbs Docker, localhost+LAN MCPs, mDNS peers + Web Dashboard)")
+		autoMode       = flag.Bool("auto", false, "Zero-config local gateway mode (auto-absorbs Docker and localhost MCPs + Web Dashboard; add -auto-lan / -mdns for network discovery)")
 		watch          = flag.Bool("watch", false, "Hot-reload configuration file on changes")
 		pluginDir      = flag.String("plugin-dir", "", "Additional plugin directory to watch for drop-in MCP manifests/binaries")
 		importMCPJSON  = flag.String("import-mcp-json", "", "Comma-separated Claude/Cursor/VSCode mcp.json paths to auto-absorb")
@@ -40,6 +40,7 @@ func main() {
 		endpoint      = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
 		logLevel      = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
 		authToken     = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
+		insecureNoAuth = flag.Bool("insecure-no-auth", false, "Allow non-loopback HTTP binds and mDNS peering without an auth token (unsafe)")
 		allowOpenCtl  = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
 		syncWait      = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
 		showVer       = flag.Bool("version", false, "Print version and exit")
@@ -87,6 +88,10 @@ func main() {
 	}
 	if *allowOpenCtl {
 		cfg.Upstream.AllowUnauthenticatedControl = true
+	}
+	if *insecureNoAuth {
+		cfg.Upstream.InsecureNoAuth = true
+		cfg.Mesh.InsecureNoAuth = true
 	}
 	if *logLevel != "" {
 		cfg.Cell.LogLevel = *logLevel
@@ -142,6 +147,10 @@ func main() {
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "cell-mcp: invalid configuration: %v\n", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateExposure(); err != nil {
+		fmt.Fprintf(os.Stderr, "cell-mcp: %v\n", err)
 		os.Exit(1)
 	}
 

@@ -136,6 +136,9 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateExposure(); err != nil {
+		return nil, err
+	}
 
 	c := &Cell{
 		cfg:              cfg,
