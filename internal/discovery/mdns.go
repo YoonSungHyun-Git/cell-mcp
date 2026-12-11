@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/mesh"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/mesh"
 )
 
 // MDNSProvider discovers sibling Cell-MCP peer hubs on the local network via RFC 6762 mDNS

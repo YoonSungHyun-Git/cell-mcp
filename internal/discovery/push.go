@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // PushProvider allows any MCP server, sidecar, or user on the network to dynamically

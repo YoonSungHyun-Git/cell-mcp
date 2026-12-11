@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/discovery"
-	"github.com/cell-mcp/cell-mcp/internal/mesh"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/discovery"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/mesh"
 )
 
 // A captured signed announcement re-sent with a different host must not be absorbed.

@@ -14,8 +14,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/discovery"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/discovery"
 )
 
 func TestExpandCIDRHostsCapsToSlash24(t *testing.T) {

@@ -178,6 +178,12 @@ go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
 ```
 
+Or install with `go install` (releases after v1.4.0; earlier tags used a different module path):
+
+```bash
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
+```
+
 ### Docker
 
 ```bash

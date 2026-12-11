@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // version is set at release build time with -ldflags "-X main.version=vX.Y.Z".
@@ -46,19 +46,19 @@ func main() {
 		metaThreshold  = flag.Int("meta-threshold", 0, "Override auto-mode tool compression threshold (default 50)")
 		dpThreshold    = flag.Int("dataplane-threshold", 0, "Override Zero-Copy Data Plane spill threshold in bytes (default 4096)")
 		meshEnabled    = flag.Bool("mesh", false, "Enable P2P Cell-to-Cell mesh mode")
-		mdnsEnabled   = flag.Bool("mdns", false, "Enable zero-config LAN mDNS peer discovery & announcement (implies -mesh)")
-		meshCluster   = flag.String("mesh-cluster", "", "Override mesh cluster name (default 'default')")
-		meshRole      = flag.String("mesh-role", "", "Override mesh role (peer, hub, leaf)")
-		meshToken     = flag.String("mesh-token", "", "Override shared mesh authentication token")
-		transport     = flag.String("transport", "", "Override upstream transport (stdio, http, sse)")
-		addr          = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
-		endpoint      = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
-		logLevel      = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
-		authToken     = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
+		mdnsEnabled    = flag.Bool("mdns", false, "Enable zero-config LAN mDNS peer discovery & announcement (implies -mesh)")
+		meshCluster    = flag.String("mesh-cluster", "", "Override mesh cluster name (default 'default')")
+		meshRole       = flag.String("mesh-role", "", "Override mesh role (peer, hub, leaf)")
+		meshToken      = flag.String("mesh-token", "", "Override shared mesh authentication token")
+		transport      = flag.String("transport", "", "Override upstream transport (stdio, http, sse)")
+		addr           = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
+		endpoint       = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
+		logLevel       = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
+		authToken      = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
 		insecureNoAuth = flag.Bool("insecure-no-auth", false, "Allow non-loopback HTTP binds and mDNS peering without an auth token (unsafe)")
-		allowOpenCtl  = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
-		syncWait      = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
-		showVer       = flag.Bool("version", false, "Print version and exit")
+		allowOpenCtl   = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
+		syncWait       = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
+		showVer        = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
 

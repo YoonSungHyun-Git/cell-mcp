@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/discovery"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/discovery"
 )
 
 func TestDockerProviderRealTimeEventsStream(t *testing.T) {

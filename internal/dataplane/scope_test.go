@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cell-mcp/cell-mcp/internal/dataplane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/dataplane"
 )
 
 func TestScopedStoreIsolatesOwners(t *testing.T) {

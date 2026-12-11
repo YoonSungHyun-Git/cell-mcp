@@ -13,13 +13,13 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/dataplane"
-	"github.com/cell-mcp/cell-mcp/internal/discovery"
-	"github.com/cell-mcp/cell-mcp/internal/membrane"
-	"github.com/cell-mcp/cell-mcp/internal/mesh"
-	"github.com/cell-mcp/cell-mcp/internal/protocol"
-	"github.com/cell-mcp/cell-mcp/internal/registry"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/dataplane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/discovery"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/membrane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/mesh"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/protocol"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/registry"
 )
 
 // MeshStatus summarizes the Cell's P2P mesh membership and peering state.

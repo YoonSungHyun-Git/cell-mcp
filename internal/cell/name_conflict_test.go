@@ -11,10 +11,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/discovery"
-	"github.com/cell-mcp/cell-mcp/internal/membrane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/discovery"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/membrane"
 )
 
 // chanProvider is a test discovery provider whose events are pushed by the test.

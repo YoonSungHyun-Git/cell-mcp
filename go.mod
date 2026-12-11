@@ -1,4 +1,4 @@
-module github.com/cell-mcp/cell-mcp
+module github.com/YoonSungHyun-Git/cell-mcp
 
 go 1.25.0
 

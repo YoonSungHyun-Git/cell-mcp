@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // ProbeResult describes a live MCP endpoint discovered by protocol fingerprinting.

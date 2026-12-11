@@ -178,6 +178,12 @@ go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
 ```
 
+`go install`로 설치할 수도 있습니다(v1.4.0 다음 릴리스부터 가능합니다. 이전 태그는 모듈 경로가 달랐습니다).
+
+```bash
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
+```
+
 ### Docker 실행
 
 ```bash
