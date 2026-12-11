@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ type UpstreamOptions struct {
 	MaxHops         int
 	Server          *mcp.Server
 	StatusFunc      func() any
+	HistoryFunc     func(window time.Duration) any
 	RegisterFunc    func(srv config.ServerConfig, ttl time.Duration) error
 	UnregisterFunc  func(name string) error
 	SearchToolsFunc func(ctx context.Context, query string, limit int) any
@@ -133,6 +135,34 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(opts.StatusFunc())
+	})
+
+	// Metrics history (ring buffer of periodic samples) for dashboard trend charts.
+	// ?window=<seconds> limits the result to recent samples.
+	mux.HandleFunc("/api/v1/metrics/history", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var window time.Duration
+		if raw := r.URL.Query().Get("window"); raw != "" {
+			secs, err := strconv.Atoi(raw)
+			if err != nil || secs < 0 {
+				http.Error(w, "window must be a non-negative number of seconds", http.StatusBadRequest)
+				return
+			}
+			window = time.Duration(secs) * time.Second
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if opts.HistoryFunc == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"points": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(opts.HistoryFunc(window))
 	})
 
 	// Active Network Self-Registration API: POST /api/v1/register, DELETE /api/v1/register/{name}

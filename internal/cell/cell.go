@@ -104,6 +104,7 @@ type Cell struct {
 	dataPlane        *dataplane.Store
 	sessionOwners    sessionOwners
 	metrics          *toolMetrics
+	history          *metricsHistory
 	policy           *toolPolicy
 	embedder         registry.Embedder
 	transportFactory TransportFactory
@@ -152,7 +153,8 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		organelles:       make(map[string]*Organelle),
 		exposedTools:     make(map[string]*mcp.Tool),
 		metrics:          newToolMetrics(),
-		policy:           newToolPolicy(cfg.Policy),
+		history:          newMetricsHistory(defaultHistoryInterval, defaultHistoryCapacity),
+		policy:          newToolPolicy(cfg.Policy),
 		startedAt:        time.Now(),
 	}
 	for _, opt := range opts {
@@ -293,6 +295,9 @@ func (c *Cell) Start(ctx context.Context) error {
 			}
 		}(p.Name(), evCh)
 	}
+
+	c.wg.Add(1)
+	go c.runHistorySampler(runCtx)
 
 	c.logger.Info("cell core started",
 		"providers", len(providers),
@@ -465,7 +470,8 @@ func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
 		MaxHops:         c.cfg.Mesh.MaxHops,
 		Server:          c.server,
 		StatusFunc:      func() any { return c.Status() },
-		RegisterFunc:    c.RegisterServer,
+		HistoryFunc:     func(window time.Duration) any { return c.MetricsHistory(window) },
+		RegisterFunc:   c.RegisterServer,
 		UnregisterFunc:  c.UnregisterServer,
 		SearchToolsFunc: c.SearchToolsSnapshot,
 		CallToolFunc:    c.InvokeTool,
