@@ -444,6 +444,46 @@ func (s *Store) Stats() Stats {
 	}
 }
 
+// ViewStats reports Data Plane usage for this owner view (one client session) next to the
+// shared limits. Unlike Stats, it carries no figures about other owners' handles or totals.
+type ViewStats struct {
+	Enabled        bool  `json:"enabled"`
+	ThresholdBytes int   `json:"threshold_bytes"`
+	ActiveBlobs    int   `json:"active_blobs"`
+	DiskBlobs      int   `json:"disk_blobs"`
+	UsedBytes      int64 `json:"used_bytes"`
+	UsedDiskBytes  int64 `json:"used_disk_bytes"`
+	MaxBytes       int64 `json:"max_bytes"`
+	MaxDiskBytes   int64 `json:"max_disk_bytes"`
+}
+
+// ViewStats returns usage counted over this view's own live handles.
+func (s *Store) ViewStats() ViewStats {
+	s.mu.Lock()
+	s.evictExpiredLocked(time.Now())
+	st := ViewStats{
+		Enabled:        s.cfg.Enabled,
+		ThresholdBytes: s.cfg.ThresholdBytes,
+		MaxBytes:       s.cfg.MaxMemoryBytes,
+		MaxDiskBytes:   s.cfg.MaxDiskBytes,
+	}
+	for e := s.lru.Front(); e != nil; e = e.Next() {
+		b := e.Value.(*Blob)
+		if b.Owner != s.owner {
+			continue
+		}
+		st.ActiveBlobs++
+		if b.DiskPath != "" {
+			st.DiskBlobs++
+			st.UsedDiskBytes += int64(b.SizeBytes)
+		} else {
+			st.UsedBytes += int64(b.SizeBytes)
+		}
+	}
+	s.mu.Unlock()
+	return st
+}
+
 func (s *Store) evictExpiredLocked(now time.Time) {
 	for e := s.lru.Back(); e != nil; {
 		prev := e.Prev()

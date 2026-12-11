@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // ScoredTool pairs a registry ToolEntry with its computed relevance score.

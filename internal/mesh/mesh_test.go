@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/mesh"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/mesh"
 )
 
 func TestMDNSWireEncodeDecodeRoundTrip(t *testing.T) {

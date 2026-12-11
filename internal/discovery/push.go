@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // PushProvider allows any MCP server, sidecar, or user on the network to dynamically
@@ -88,6 +88,17 @@ func (p *PushProvider) Register(srv config.ServerConfig, ttl time.Duration) erro
 		Server: srv,
 	})
 	return nil
+}
+
+// ExpiresAt reports when a registration lease ends. ok is false for unknown or persistent entries.
+func (p *PushProvider) ExpiresAt(name string) (expires time.Time, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, found := p.entries[name]
+	if !found || e.expiresAt.IsZero() {
+		return time.Time{}, false
+	}
+	return e.expiresAt, true
 }
 
 // Unregister immediately removes a dynamically registered MCP server.

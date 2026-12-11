@@ -7,15 +7,30 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
-var version = "1.2.0-zerocopy"
+// version is set at release build time with -ldflags "-X main.version=vX.Y.Z".
+// When empty, binaryVersion falls back to the module version recorded by `go install`.
+var version = ""
+
+// binaryVersion returns the version this binary was built as: the ldflags value, else the
+// module version from build info (set by `go install module@vX.Y.Z`), else "dev".
+func binaryVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	var (
@@ -31,24 +46,24 @@ func main() {
 		metaThreshold  = flag.Int("meta-threshold", 0, "Override auto-mode tool compression threshold (default 50)")
 		dpThreshold    = flag.Int("dataplane-threshold", 0, "Override Zero-Copy Data Plane spill threshold in bytes (default 4096)")
 		meshEnabled    = flag.Bool("mesh", false, "Enable P2P Cell-to-Cell mesh mode")
-		mdnsEnabled   = flag.Bool("mdns", false, "Enable zero-config LAN mDNS peer discovery & announcement (implies -mesh)")
-		meshCluster   = flag.String("mesh-cluster", "", "Override mesh cluster name (default 'default')")
-		meshRole      = flag.String("mesh-role", "", "Override mesh role (peer, hub, leaf)")
-		meshToken     = flag.String("mesh-token", "", "Override shared mesh authentication token")
-		transport     = flag.String("transport", "", "Override upstream transport (stdio, http, sse)")
-		addr          = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
-		endpoint      = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
-		logLevel      = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
-		authToken     = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
+		mdnsEnabled    = flag.Bool("mdns", false, "Enable zero-config LAN mDNS peer discovery & announcement (implies -mesh)")
+		meshCluster    = flag.String("mesh-cluster", "", "Override mesh cluster name (default 'default')")
+		meshRole       = flag.String("mesh-role", "", "Override mesh role (peer, hub, leaf)")
+		meshToken      = flag.String("mesh-token", "", "Override shared mesh authentication token")
+		transport      = flag.String("transport", "", "Override upstream transport (stdio, http, sse)")
+		addr           = flag.String("addr", "", "Override upstream HTTP/SSE listen address (e.g. 0.0.0.0:8080)")
+		endpoint       = flag.String("endpoint", "", "Override upstream HTTP/SSE path (e.g. /mcp or /sse)")
+		logLevel       = flag.String("log-level", "", "Override log level (debug, info, warn, error)")
+		authToken      = flag.String("auth-token", "", "Upstream bearer token (falls back to the CELL_AUTH_TOKEN environment variable)")
 		insecureNoAuth = flag.Bool("insecure-no-auth", false, "Allow non-loopback HTTP binds and mDNS peering without an auth token (unsafe)")
-		allowOpenCtl  = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
-		syncWait      = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
-		showVer       = flag.Bool("version", false, "Print version and exit")
+		allowOpenCtl   = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
+		syncWait       = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
+		showVer        = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
 
 	if *showVer {
-		fmt.Printf("cell-mcp %s\n", version)
+		fmt.Printf("cell-mcp %s\n", binaryVersion())
 		return
 	}
 
@@ -64,6 +79,11 @@ func main() {
 		}
 	} else {
 		cfg = config.Default()
+	}
+	// cell.version (reported to clients as serverInfo.version and in mDNS announcements)
+	// follows the binary version unless the config file sets it explicitly.
+	if cfg.Cell.Version == "" {
+		cfg.Cell.Version = binaryVersion()
 	}
 
 	// Apply zero-config auto gateway preset first so explicit flags can still override it.

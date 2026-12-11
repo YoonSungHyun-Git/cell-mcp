@@ -93,7 +93,15 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 
 ### Transport Multiplexing, Observability & Web Dashboard
 - Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default. Binding to loopback alone does not stop web pages in your browser from reaching the gateway, so requests are also checked by Host and Origin (see [Security Defaults](#security-defaults)).
-- Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, zero-copy token savings, per-tool call/error/latency metrics, and `sessionStorage`-backed Bearer token auth.
+- Built-in dashboard at `http://127.0.0.1:8080/` (no external assets, works offline), with four tabs:
+  - **Overview**: a banner that appears only when servers need attention (isolated, stopped, degraded, or failing many calls), with the last error, the time until the next reconnect, and **Retry now**; a summary strip (healthy servers, calls per minute, error rate, p95 latency, each with its time window); **What clients see** (how many downstream tools reach clients and as how many gateway tools, the routing mode and its meta switch point, and estimated tokens kept out of context); a servers table that lists problems first, with sync, retry, and lease times; calls per minute over the last hour; the slowest tools by p95; an **Activity** list of the last hour (breaker, reconnects, health, error-rate alerts, registrations, peers, routing and config changes); **Mesh** and **Access and policy** summaries; and data plane memory and disk use.
+  - **Servers**: every server with state, discovery source, calls per minute, error rate over the last 5 minutes, and p95. The row menu offers Retry now, View errors, and Detach. **Add server** registers an HTTP/SSE server.
+  - **Tools**: search by name or description, then run the tool from a form generated from its input schema (or edit the arguments as JSON). Tools without `readOnlyHint` show a warning before running. Shows the result with elapsed time, a latency histogram for the selected tool, and per-tool metrics sorted by errors.
+  - **Data plane**: memory and disk quotas, memory use over the last hour, and blob and transfer counters.
+- Bearer token entry is kept in `sessionStorage` for the current tab. **Connect a client** lists the `/mcp`, `/sse`, and register URLs.
+- `POST /api/v1/servers/{name}/retry` skips the remaining reconnect backoff for a server that is waiting to reconnect (`202`; `409` if it is not waiting). It uses the same rules as the other control endpoints. `/status` reports `next_retry_at` for waiting servers, `lease_ends_at` for servers registered with a TTL, `client_tools` (the size of the gateway's `tools/list`), and an `access` section (listen address, whether a token is required, allowed origins and hosts, policy rules, tools hidden by policy). The token value itself is never included.
+- `GET /api/v1/events[?window=<seconds>&limit=<n>]` returns recent activity events, newest first. The gateway keeps the last 500 in memory; they reset on restart.
+- `/status` includes latency histograms, p50/p95/p99 estimates (from fixed buckets) and per-server totals. `GET /api/v1/metrics/history[?window=<seconds>]` returns up to one hour of 10-second samples, kept in memory and reset on restart. Both use the same Bearer token as the rest of the API.
 
 ### Context Optimization, Access Policy & Fault Isolation
 - **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting.
@@ -118,7 +126,7 @@ These defaults changed in the security hardening release. Each item lists how to
 | mDNS announcements use a new signed format that includes a timestamp; peers reject announcements more than 2 minutes off their clock. | Proof covered only cell ID, cluster and port. | Upgrade all mesh nodes together and keep their clocks in sync (NTP). Older and newer nodes do not see each other over mDNS. Explicit `mesh.peers` entries are unaffected. |
 | The Docker image still runs `-auto -addr 0.0.0.0:8080`, so it now needs a token. | Started without a token. | Pass `-e CELL_AUTH_TOKEN=<secret>` (see [Docker](#docker)). |
 | Browser requests with an `Origin` header that does not match the gateway's own origin get `403` on every endpoint (including `/mcp` and `/sse`). | No Origin check. | Add trusted web origins to `upstream.allowed_origins` (e.g. `["https://my-ui.example"]`), or `["*"]` to disable the check. Clients that send no `Origin` (MCP SDKs, CLI tools, curl) are unaffected. |
-| `cell-ref://` handles belong to the client session that created them. Other sessions cannot list, inspect, transform, pipe or pass them to tools. Handle IDs are now 32 hex characters. A Streamable HTTP client that reconnects gets a new session and cannot use handles from the old one. stdio and legacy SSE connections each get their own scope, and calls through `POST /api/v1/tools/call` share one separate scope. | Any client could list and use any handle. | No setting restores sharing. Keep using a handle in the session that created it, or re-run the producing tool after reconnecting. Handles still expire after `dataplane.ttl`; the memory and disk limits are shared by all sessions. |
+| `cell-ref://` handles belong to the client session that created them. Other sessions cannot list, inspect, transform, pipe or pass them to tools, and `cell__ref_list` reports usage for the calling session only. Handle IDs are now 32 hex characters. A Streamable HTTP client that reconnects gets a new session and cannot use handles from the old one. stdio and legacy SSE connections each get their own scope, and calls through `POST /api/v1/tools/call` share one separate scope. | Any client could list and use any handle. | No setting restores sharing. Keep using a handle in the session that created it, or re-run the producing tool after reconnecting. Handles still expire after `dataplane.ttl`; the memory and disk limits are shared by all sessions. |
 
 Example:
 
@@ -176,6 +184,12 @@ Requires Go 1.25+.
 ```bash
 go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
+```
+
+Or install with `go install` (releases after v1.4.0; earlier tags used a different module path):
+
+```bash
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
 ### Docker

@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/cell-mcp/cell-mcp/internal/protocol"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/protocol"
 )
 
 // TransportType identifies an MCP transport protocol.
@@ -87,15 +87,15 @@ const (
 
 // MeshConfig configures Phase 4 P2P Cell-to-Cell swarming, authentication, and mDNS.
 type MeshConfig struct {
-	Enabled   bool         `yaml:"enabled" json:"enabled"`
-	Cluster   string       `yaml:"cluster" json:"cluster"`
-	Role      MeshRole     `yaml:"role" json:"role"`
-	AuthToken string       `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	Enabled   bool     `yaml:"enabled" json:"enabled"`
+	Cluster   string   `yaml:"cluster" json:"cluster"`
+	Role      MeshRole `yaml:"role" json:"role"`
+	AuthToken string   `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
 	// InsecureNoAuth allows mDNS discovery without auth_token, accepting any LAN announcement.
-	InsecureNoAuth bool `yaml:"insecure_no_auth,omitempty" json:"insecure_no_auth,omitempty"`
-	MaxHops        int  `yaml:"max_hops" json:"max_hops"`
-	MDNS      MDNSConfig   `yaml:"mdns" json:"mdns"`
-	Peers     []PeerConfig `yaml:"peers,omitempty" json:"peers,omitempty"`
+	InsecureNoAuth bool         `yaml:"insecure_no_auth,omitempty" json:"insecure_no_auth,omitempty"`
+	MaxHops        int          `yaml:"max_hops" json:"max_hops"`
+	MDNS           MDNSConfig   `yaml:"mdns" json:"mdns"`
+	Peers          []PeerConfig `yaml:"peers,omitempty" json:"peers,omitempty"`
 }
 
 // MDNSConfig configures zero-config LAN peer discovery and announcement over UDP multicast.
@@ -326,7 +326,7 @@ func Default() *CellConfig {
 		Cell: CellIdentityConfig{
 			ID:       generateCellID(),
 			Name:     "cell-mcp",
-			Version:  "0.1.0",
+			Version:  "", // cmd/cell-mcp fills in the binary version; cell.New falls back to "dev"
 			LogLevel: "info",
 		},
 		Upstream: UpstreamConfig{

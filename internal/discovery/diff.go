@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/protocol"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/protocol"
 )
 
 // diffServers computes deterministic Added, Updated, and Removed discovery events

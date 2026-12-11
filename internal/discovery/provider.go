@@ -3,7 +3,7 @@ package discovery
 import (
 	"context"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // EventType describes a lifecycle change detected by a Discovery Provider.

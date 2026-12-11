@@ -13,9 +13,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/membrane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/membrane"
 )
 
 func TestGatewayControlPlaneDualProtocolRegisterDashboardAndToolCall(t *testing.T) {
@@ -55,7 +55,7 @@ func TestGatewayControlPlaneDualProtocolRegisterDashboardAndToolCall(t *testing.
 	}
 	uiBody, _ := io.ReadAll(uiResp.Body)
 	_ = uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "Cell-MCP Network Gateway") {
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "<title>cell-mcp gateway</title>") {
 		t.Fatalf("unexpected dashboard response: status=%d", uiResp.StatusCode)
 	}
 
@@ -228,7 +228,7 @@ func TestGatewayBearerAuthEnforced(t *testing.T) {
 	}
 	uiBody, _ := io.ReadAll(uiResp.Body)
 	_ = uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "authBar") {
-		t.Fatalf("expected dashboard with authBar on /, got status=%d", uiResp.StatusCode)
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "id=\"authInput\"") {
+		t.Fatalf("expected dashboard with token input on /, got status=%d", uiResp.StatusCode)
 	}
 }
