@@ -3,134 +3,231 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Cell-MCP Auto-Absorption Gateway</title>
+<title>cell-mcp gateway</title>
 <style>
 /*@CELL_CSS@*/
 </style>
 </head>
 <body>
-<header>
-  <h1><span class="dot"></span> Cell-MCP Network Gateway <span id="cellMeta" class="muted"></span></h1>
-  <div class="endpoints">
-    <span>Streamable HTTP: <code id="epMCP"></code></span>
-    <span>Legacy SSE: <code id="epSSE"></code></span>
-    <span>Register API: <code>POST /api/v1/register</code></span>
-    <span id="liveState" class="muted">Live · 3s</span>
-    <button id="btnAuth" class="small">Auth</button>
-  </div>
-</header>
-<div id="authBar" class="authbar hidden">
-  <span class="muted">Bearer Token (required when auth_token is set):</span>
-  <input id="authInput" type="password" placeholder="Paste bearer token..." />
-  <button id="btnSaveToken">Save</button>
-  <button id="btnClearToken" class="danger">Clear</button>
-  <span id="authMsg" class="muted"></span>
-</div>
-<main>
-  <section class="kpis">
-    <div class="kpi"><div class="label">Servers healthy</div><div class="val" id="kServers">-</div><div class="sub" id="kServersSub">-</div><svg class="spark" id="spServers" aria-label="Healthy servers, last hour"></svg></div>
-    <div class="kpi"><div class="label">Tools</div><div class="val" id="kTools">-</div><div class="sub" id="kToolsSub">-</div><div class="sub" id="kMode">-</div></div>
-    <div class="kpi"><div class="label">Calls / min</div><div class="val" id="kRate">-</div><div class="sub" id="kRateSub">-</div><svg class="spark" id="spCalls" aria-label="Calls per interval, last hour"></svg></div>
-    <div class="kpi"><div class="label">Error rate (5 min)</div><div class="val" id="kErr">-</div><div class="sub" id="kErrSub">-</div><svg class="spark" id="spErrors" aria-label="Errors per interval, last hour"></svg></div>
-    <div class="kpi"><div class="label">p95 latency</div><div class="val" id="kP95">-</div><div class="sub" id="kP95Sub">-</div><svg class="spark" id="spP95" aria-label="Interval p95 latency, last hour"></svg></div>
-    <div class="kpi"><div class="label">Tokens saved (est.)</div><div class="val" id="kTokens">-</div><div class="sub" id="kTokensSub">-</div><svg class="spark" id="spTokens" aria-label="Estimated tokens saved, last hour"></svg></div>
-  </section>
-
-  <section class="grid">
-    <div class="card">
-      <h2>Server health <span class="muted" id="healthSummary"></span></h2>
-      <svg class="stack" id="stateBar" aria-label="Servers by state"></svg>
-      <div class="legend" id="stateLegend"></div>
-      <div class="tiles" id="serverTiles"></div>
-      <div class="row register">
-        <input id="regName" placeholder="Server name (e.g. weather)" />
-        <input id="regURL" placeholder="http://192.168.1.50:8081/mcp" />
-        <select id="regTransport"><option value="http">http</option><option value="sse">sse</option></select>
-        <button id="btnRegister">+ Absorb</button>
-      </div>
+<header class="topbar">
+  <div class="wrap topbar-row">
+    <div class="brand">
+      <span class="brand-name">cell-mcp</span>
+      <span class="brand-meta mono" id="cellMeta"></span>
     </div>
-    <div class="card">
-      <h2>Topology <span class="muted" id="meshSummary"></span></h2>
-      <svg class="chart" id="topology" aria-label="Gateway and absorbed servers"></svg>
-      <div class="legend">
-        <span class="lg"><svg viewBox="0 0 12 12" class="sw"><circle cx="6" cy="6" r="5" class="node-shape"/></svg>MCP server</span>
-        <span class="lg"><svg viewBox="0 0 12 12" class="sw"><rect x="2" y="2" width="8" height="8" transform="rotate(45 6 6)" class="node-shape"/></svg>Peer cell</span>
-        <span class="lg muted">Line width = calls · color = state</span>
-      </div>
-      <h3>Servers by discovery source</h3>
-      <svg class="chart" id="sourceBars" aria-label="Servers by discovery source"></svg>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Traffic, last hour <span class="muted" id="trafficSummary"></span></h2>
-    <div class="grid2">
-      <div><h3>Calls per 10 s</h3><svg class="chart" id="tsCalls" aria-label="Calls per sample interval"></svg></div>
-      <div><h3>Errors per 10 s</h3><svg class="chart" id="tsErrors" aria-label="Errors per sample interval"></svg></div>
-    </div>
-  </section>
-
-  <section class="grid">
-    <div class="card">
-      <h2>Latency distribution
-        <select id="histTool" aria-label="Latency histogram scope"><option value="">All tools</option></select>
-      </h2>
-      <svg class="chart" id="latHist" aria-label="Latency histogram"></svg>
-      <div class="muted">Percentiles are estimated from fixed buckets.</div>
-    </div>
-    <div class="card">
-      <h2>Calls by server <span class="muted">errors in red</span></h2>
-      <svg class="chart" id="serverBars" aria-label="Calls per server"></svg>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Zero-copy data plane <span class="muted" id="dpSummary"></span></h2>
-    <div class="grid2">
-      <div>
-        <div class="gauge-row"><span>Memory</span><span class="muted" id="gMemText">-</span></div>
-        <svg class="gauge" id="gMem" aria-label="Memory quota usage"></svg>
-        <div class="gauge-row"><span>Disk spill</span><span class="muted" id="gDiskText">-</span></div>
-        <svg class="gauge" id="gDisk" aria-label="Disk quota usage"></svg>
-        <div class="muted gauge-note">Ticks mark 80% and 95% of quota.</div>
-        <dl class="facts" id="dpFacts"></dl>
-      </div>
-      <div><h3>Memory in use, last hour</h3><svg class="chart" id="tsMem" aria-label="Data plane memory usage"></svg></div>
-    </div>
-  </section>
-
-  <section class="grid wide-right">
-    <div class="card">
-      <h2>Unified Tool Catalog &amp; Live Tester</h2>
-      <div class="row">
-        <input id="toolQuery" placeholder="Search tools by intent or keyword (BM25 + N-gram)..." />
-        <button id="btnSearch">Search</button>
-      </div>
-      <div class="tool-list" id="toolList"></div>
-      <div id="tester" class="tester hidden">
-        <div class="row">
-          <strong id="selTool" class="mono accent"></strong>
-          <button id="btnInvoke">Run Tool</button>
+    <div class="top-actions">
+      <span class="muted" id="updated" aria-live="polite">Connecting…</span>
+      <div class="pop-anchor">
+        <button class="btn" id="btnConnect" aria-expanded="false" aria-controls="connectPop">Connect a client</button>
+        <div class="popover hidden" id="connectPop" role="dialog" aria-label="Client endpoints">
+          <p class="pop-title">Point an MCP client at one of these URLs</p>
+          <dl class="endpoints">
+            <dt>Streamable HTTP</dt><dd><code class="mono" id="epMCP"></code><button class="btn btn-small" data-copy="epMCP">Copy</button></dd>
+            <dt>Legacy SSE</dt><dd><code class="mono" id="epSSE"></code><button class="btn btn-small" data-copy="epSSE">Copy</button></dd>
+            <dt>Register a server</dt><dd><code class="mono" id="epReg"></code><button class="btn btn-small" data-copy="epReg">Copy</button></dd>
+          </dl>
+          <p class="muted small">Send <code class="mono">Authorization: Bearer &lt;token&gt;</code> when the gateway has an auth token.</p>
         </div>
-        <textarea id="toolArgs" rows="3">{}</textarea>
-        <pre id="toolOut">Ready.</pre>
+      </div>
+      <div class="pop-anchor">
+        <button class="btn" id="btnToken" aria-expanded="false" aria-controls="tokenPop">Token: not set</button>
+        <div class="popover hidden" id="tokenPop" role="dialog" aria-label="Bearer token">
+          <label class="field-label" for="authInput">Bearer token for this browser tab</label>
+          <input id="authInput" type="password" autocomplete="off" placeholder="Paste the gateway auth_token" />
+          <div class="row-end">
+            <button class="btn" id="btnClearToken">Clear</button>
+            <button class="btn btn-primary" id="btnSaveToken">Save</button>
+          </div>
+          <p class="muted small" id="authMsg">Kept in sessionStorage until this tab closes.</p>
+        </div>
       </div>
     </div>
-    <div class="card">
-      <h2>Tool call metrics <span id="stMetricsSummary" class="muted">0 calls · 0 errors</span></h2>
-      <div class="table-wrap">
-        <table>
-          <thead><tr>
-            <th data-sort="tool">Tool</th><th data-sort="calls" class="num">Calls</th>
-            <th data-sort="err_rate">Error rate</th><th data-sort="p95_latency_ms" class="num">p95</th>
-            <th data-sort="max_latency_ms" class="num">Max</th><th>Last error</th>
-          </tr></thead>
-          <tbody id="metricsBody"></tbody>
-        </table>
-      </div>
+  </div>
+  <nav class="wrap tabs" aria-label="Sections">
+    <a href="#overview" data-tab="overview">Overview</a>
+    <a href="#servers" data-tab="servers">Servers</a>
+    <a href="#tools" data-tab="tools">Tools</a>
+    <a href="#dataplane" data-tab="dataplane">Data plane</a>
+  </nav>
+</header>
+
+<div class="notice wrap hidden" id="authNotice" role="alert">
+  The gateway asked for a bearer token. Use <strong>Token</strong> at the top right to enter it.
+</div>
+
+<!-- Overview -->
+<main class="wrap view" id="view-overview" data-view="overview">
+  <section class="attention hidden" id="attention" aria-labelledby="attTitle">
+    <h2 id="attTitle"></h2>
+    <div id="attRows"></div>
+  </section>
+
+  <section class="strip" aria-label="Summary">
+    <div class="strip-cell">
+      <div class="strip-label">Servers healthy</div>
+      <div class="strip-value" id="sHealthy">–</div>
+      <div class="strip-sub" id="sHealthySub"></div>
     </div>
+    <div class="strip-cell">
+      <div class="strip-label">Calls per minute</div>
+      <div class="strip-value" id="sRate">–</div>
+      <div class="strip-sub" id="sRateSub"></div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">Error rate</div>
+      <div class="strip-value" id="sErr">–</div>
+      <div class="strip-sub" id="sErrSub"></div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">p95 latency</div>
+      <div class="strip-value" id="sP95">–</div>
+      <div class="strip-sub" id="sP95Sub"></div>
+    </div>
+  </section>
+
+  <div class="cols">
+    <section class="panel col-main" aria-labelledby="ovSrvTitle">
+      <div class="panel-head">
+        <h2 id="ovSrvTitle">Servers</h2>
+        <div class="head-actions" data-server-controls="overview"></div>
+      </div>
+      <div data-register-slot="overview"></div>
+      <div class="table-scroll"><table class="t" data-servers-table="overview"></table></div>
+      <div class="panel-foot" id="ovSrvFoot"></div>
+    </section>
+
+    <div class="col-side">
+      <section class="panel pad" aria-labelledby="callsTitle">
+        <div class="panel-head-inline">
+          <h2 id="callsTitle">Calls, last hour</h2>
+          <div class="legend">
+            <span><i class="key key-ok"></i>Succeeded</span>
+            <span><i class="key key-err"></i>Failed</span>
+          </div>
+        </div>
+        <svg class="calls-chart" id="callsChart" role="img" aria-label="Calls per minute over the last hour"></svg>
+        <div class="axis-row muted small"><span>60 min ago</span><span>30 min</span><span>Now</span></div>
+      </section>
+
+      <section class="panel pad" aria-labelledby="slowTitle">
+        <h2 id="slowTitle">Slowest tools <span class="muted h-sub" id="slowSub"></span></h2>
+        <div class="slow-list" id="slowList"></div>
+        <a href="#tools" class="link small">All tool metrics</a>
+      </section>
+    </div>
+  </div>
+
+  <section class="panel pad" aria-labelledby="dpOvTitle">
+    <h2 id="dpOvTitle">Zero-copy data plane</h2>
+    <div class="dp-grid" data-dp-summary></div>
   </section>
 </main>
+
+<!-- Servers -->
+<main class="wrap view hidden" id="view-servers" data-view="servers">
+  <section class="panel" aria-labelledby="srvTitle">
+    <div class="panel-head">
+      <h2 id="srvTitle">Servers <span class="muted h-sub" id="srvSub"></span></h2>
+      <div class="head-actions" data-server-controls="servers"></div>
+    </div>
+    <div data-register-slot="servers"></div>
+    <div class="table-scroll"><table class="t" data-servers-table="servers"></table></div>
+  </section>
+</main>
+
+<!-- Tools -->
+<main class="wrap view hidden" id="view-tools" data-view="tools">
+  <div class="cols">
+    <section class="panel col-narrow" aria-labelledby="catTitle">
+      <div class="pad stack">
+        <h2 id="catTitle">Tools <span class="muted h-sub" id="catSub"></span></h2>
+        <label class="field-label" for="toolQuery">Search by name or what it does</label>
+        <input id="toolQuery" type="search" autocomplete="off" />
+      </div>
+      <ul class="tool-list" id="toolList" aria-label="Matching tools"></ul>
+    </section>
+
+    <section class="panel pad col-wide stack-lg" id="runner" aria-label="Selected tool">
+      <p class="muted" id="runnerEmpty">Pick a tool on the left to see its inputs and run it.</p>
+      <div class="hidden stack-lg" id="runnerBody">
+        <div>
+          <div class="muted small" id="rMeta"></div>
+          <h2 class="tool-title mono" id="rName"></h2>
+          <p class="tool-desc" id="rDesc"></p>
+        </div>
+        <form id="rForm" class="form-grid" novalidate></form>
+        <div class="hidden" id="rJsonWrap">
+          <label class="field-label" for="rJson">Arguments as JSON</label>
+          <textarea id="rJson" rows="8" class="mono" spellcheck="false"></textarea>
+        </div>
+        <div class="run-row">
+          <button type="button" class="link-btn" id="rToggleJson">Edit as JSON</button>
+          <div class="run-right">
+            <span class="warn-text hidden" id="rWarn">This tool changes data. Running it has real effects.</span>
+            <button type="button" class="btn btn-primary" id="rRun">Run tool</button>
+          </div>
+        </div>
+        <div class="result hidden" id="rResult">
+          <div class="result-head"><span class="strong">Result</span><span id="rStatus"></span></div>
+          <pre class="mono" id="rOut"></pre>
+        </div>
+        <div class="hidden" id="rLatWrap">
+          <h3 class="h3">Latency since start <span class="muted h-sub" id="rLatSub"></span></h3>
+          <svg class="hist" id="rLat" role="img" aria-label="Latency distribution for this tool"></svg>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" aria-labelledby="metTitle">
+    <div class="panel-head">
+      <h2 id="metTitle">Tool metrics <span class="muted h-sub">since start · most errors first</span></h2>
+      <div class="head-actions" id="metFilter"></div>
+    </div>
+    <div class="table-scroll"><table class="t" id="metricsTable"></table></div>
+  </section>
+</main>
+
+<!-- Data plane -->
+<main class="wrap view hidden" id="view-dataplane" data-view="dataplane">
+  <section class="panel pad" aria-labelledby="dpTitle">
+    <h2 id="dpTitle">Zero-copy data plane <span class="muted h-sub" id="dpSub"></span></h2>
+    <div class="dp-grid" data-dp-summary></div>
+  </section>
+  <div class="cols">
+    <section class="panel pad col-main" aria-labelledby="memTitle">
+      <h2 id="memTitle">Memory in use, last hour</h2>
+      <svg class="line-chart" id="memChart" role="img" aria-label="Data plane memory in use over the last hour"></svg>
+    </section>
+    <section class="panel pad col-side" aria-labelledby="cntTitle">
+      <h2 id="cntTitle">Counters <span class="muted h-sub">since start</span></h2>
+      <dl class="facts" id="dpFacts"></dl>
+    </section>
+  </div>
+</main>
+
+<template id="tplRegister">
+  <form class="register" novalidate>
+    <div class="reg-field">
+      <label class="field-label">Name</label>
+      <input name="name" placeholder="weather" autocomplete="off" />
+    </div>
+    <div class="reg-field reg-url">
+      <label class="field-label">URL</label>
+      <input name="url" placeholder="http://192.168.1.50:8081/mcp" autocomplete="off" />
+    </div>
+    <div class="reg-field">
+      <label class="field-label">Transport</label>
+      <select name="transport"><option value="http">http</option><option value="sse">sse</option></select>
+    </div>
+    <div class="reg-actions">
+      <button type="button" class="btn" data-act="cancel-register">Cancel</button>
+      <button type="submit" class="btn btn-primary">Add server</button>
+    </div>
+    <p class="reg-msg small" role="status"></p>
+  </form>
+</template>
+
 <script>
 /*@CELL_JS@*/
 </script>

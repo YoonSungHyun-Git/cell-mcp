@@ -93,12 +93,13 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 
 ### Transport Multiplexing, Observability & Web Dashboard
 - Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default. Binding to loopback alone does not stop web pages in your browser from reaching the gateway, so requests are also checked by Host and Origin (see [Security Defaults](#security-defaults)).
-- Built-in dashboard at `http://127.0.0.1:8080/` (no external assets, works offline) shows:
-  - KPI tiles with one-hour sparklines: healthy servers, calls per minute, 5-minute error rate, p95 latency, and estimated tokens saved.
-  - Server health: a state breakdown bar, one tile per server (state, circuit breaker, restarts, discovery source, last error), a star topology of the gateway, its servers and peer cells, and servers by discovery source.
-  - Traffic: calls and errors per 10-second sample over the last hour, a latency histogram (all tools or one tool) with p50/p95 markers, and calls and errors per server.
-  - Zero-copy data plane: memory and disk quota gauges, memory use over time, and blob/transfer counters.
-  - A searchable tool catalog with a live tester, a sortable per-tool metrics table, and `sessionStorage`-backed Bearer token auth.
+- Built-in dashboard at `http://127.0.0.1:8080/` (no external assets, works offline), with four tabs:
+  - **Overview**: a banner that appears only when servers need attention (isolated, stopped, degraded, or failing many calls), with the last error, the time until the next reconnect, and **Retry now**; a summary strip (healthy servers, calls per minute, error rate, p95 latency, each with its time window); a servers table that lists problems first; calls per minute over the last hour; the slowest tools by p95; and data plane memory and disk use.
+  - **Servers**: every server with state, discovery source, calls per minute, error rate over the last 5 minutes, and p95. The row menu offers Retry now, View errors, and Detach. **Add server** registers an HTTP/SSE server.
+  - **Tools**: search by name or description, then run the tool from a form generated from its input schema (or edit the arguments as JSON). Tools without `readOnlyHint` show a warning before running. Shows the result with elapsed time, a latency histogram for the selected tool, and per-tool metrics sorted by errors.
+  - **Data plane**: memory and disk quotas, memory use over the last hour, and blob and transfer counters.
+- Bearer token entry is kept in `sessionStorage` for the current tab. **Connect a client** lists the `/mcp`, `/sse`, and register URLs.
+- `POST /api/v1/servers/{name}/retry` skips the remaining reconnect backoff for a server that is waiting to reconnect (`202`; `409` if it is not waiting). It uses the same rules as the other control endpoints. `/status` reports `next_retry_at` for waiting servers.
 - `/status` includes latency histograms, p50/p95/p99 estimates (from fixed buckets) and per-server totals. `GET /api/v1/metrics/history[?window=<seconds>]` returns up to one hour of 10-second samples, kept in memory and reset on restart. Both use the same Bearer token as the rest of the API.
 
 ### Context Optimization, Access Policy & Fault Isolation

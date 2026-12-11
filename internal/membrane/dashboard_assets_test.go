@@ -29,7 +29,7 @@ func TestDashboardIsSelfContained(t *testing.T) {
 	if strings.Contains(page, "<link") || strings.Contains(page, "@import") {
 		t.Fatal("dashboard must not load stylesheets from elsewhere")
 	}
-	for _, want := range []string{"const Charts", "refreshHistory", "--s1:"} {
+	for _, want := range []string{"const Charts", "refreshHistory", "--att-bg:", "Retry now"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("assembled page is missing %q", want)
 		}
