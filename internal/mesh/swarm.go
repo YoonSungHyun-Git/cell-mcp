@@ -176,6 +176,7 @@ func (e *memoryEndpoint) Close() error {
 // emitting a TTL=0 goodbye packet upon clean shutdown.
 type Announcer struct {
 	ann       PeerAnnouncement
+	secret    string
 	interval  time.Duration
 	transport PacketTransport
 	logger    *slog.Logger
@@ -184,8 +185,9 @@ type Announcer struct {
 	done   chan struct{}
 }
 
-// NewAnnouncer builds an mDNS peer beacon announcer.
-func NewAnnouncer(ann PeerAnnouncement, interval time.Duration, transport PacketTransport, logger *slog.Logger) *Announcer {
+// NewAnnouncer builds an mDNS peer beacon announcer. When secret is non-empty, every
+// packet carries a fresh timestamp and an HMAC proof (see ComputeAuthProof).
+func NewAnnouncer(ann PeerAnnouncement, secret string, interval time.Duration, transport PacketTransport, logger *slog.Logger) *Announcer {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
@@ -198,24 +200,37 @@ func NewAnnouncer(ann PeerAnnouncement, interval time.Duration, transport Packet
 	if logger == nil {
 		logger = slog.Default()
 	}
+	ann.ApplyDefaults()
+	ann.AuthProof = ""
 	return &Announcer{
 		ann:       ann,
+		secret:    secret,
 		interval:  interval,
 		transport: transport,
 		logger:    logger.With("component", "mdns-announcer", "cell_id", ann.CellID),
 	}
 }
 
-// Start begins periodic mDNS announcements and query responses in the background.
-func (a *Announcer) Start(parentCtx context.Context) error {
-	pkt, err := EncodeMDNSAnnouncement(a.ann)
+// packet encodes a freshly timestamped and signed announcement with the given TTL.
+func (a *Announcer) packet(ttl uint32) ([]byte, error) {
+	ann := a.ann
+	ann.TTL = ttl
+	ann.Timestamp = time.Now().Unix()
+	ann.AuthProof = ComputeAuthProof(a.secret, ann)
+	return EncodeMDNSAnnouncement(ann)
+}
+
+func (a *Announcer) send(ttl uint32) error {
+	pkt, err := a.packet(ttl)
 	if err != nil {
 		return err
 	}
-	goodbye := a.ann
-	goodbye.TTL = 0
-	goodbyePkt, err := EncodeMDNSAnnouncement(goodbye)
-	if err != nil {
+	return a.transport.Send(pkt)
+}
+
+// Start begins periodic mDNS announcements and query responses in the background.
+func (a *Announcer) Start(parentCtx context.Context) error {
+	if _, err := a.packet(a.ann.TTL); err != nil {
 		return err
 	}
 
@@ -227,12 +242,12 @@ func (a *Announcer) Start(parentCtx context.Context) error {
 		defer close(a.done)
 		defer func() {
 			// Best-effort goodbye packet on shutdown.
-			_ = a.transport.Send(goodbyePkt)
+			_ = a.send(0)
 			_ = a.transport.Close()
 		}()
 
 		// Immediate initial announcement.
-		if err := a.transport.Send(pkt); err != nil {
+		if err := a.send(a.ann.TTL); err != nil {
 			a.logger.Debug("initial mDNS announce failed", "err", err)
 		}
 
@@ -244,7 +259,7 @@ func (a *Announcer) Start(parentCtx context.Context) error {
 					return
 				}
 				if IsMDNSQuery(in.Data) {
-					_ = a.transport.Send(pkt)
+					_ = a.send(a.ann.TTL)
 				}
 			}
 		}()
@@ -256,7 +271,7 @@ func (a *Announcer) Start(parentCtx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := a.transport.Send(pkt); err != nil {
+				if err := a.send(a.ann.TTL); err != nil {
 					a.logger.Debug("periodic mDNS announce failed", "err", err)
 				}
 			}

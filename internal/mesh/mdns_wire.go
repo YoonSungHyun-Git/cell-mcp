@@ -36,6 +36,26 @@ type PeerAnnouncement struct {
 	Version   string
 	AuthProof string
 	TTL       uint32
+	// Timestamp is the Unix time (seconds) at which the announcement was signed.
+	Timestamp int64
+}
+
+// ApplyDefaults fills the fields a receiver would otherwise default, so the signed
+// values match exactly what DecodeMDNSAnnouncement reconstructs.
+func (ann *PeerAnnouncement) ApplyDefaults() {
+	if ann.Transport == "" {
+		ann.Transport = "http"
+	}
+	if ann.Endpoint == "" {
+		if ann.Transport == "sse" {
+			ann.Endpoint = "/sse"
+		} else {
+			ann.Endpoint = "/mcp"
+		}
+	}
+	if ann.Cluster == "" {
+		ann.Cluster = "default"
+	}
 }
 
 // EncodeMDNSAnnouncement encodes a PeerAnnouncement into a valid RFC 6762 mDNS response
@@ -101,6 +121,9 @@ func EncodeMDNSAnnouncement(ann PeerAnnouncement) ([]byte, error) {
 		"endpoint=" + ann.Endpoint,
 		"host=" + ann.Host,
 		"ver=" + ann.Version,
+	}
+	if ann.Timestamp > 0 {
+		txtPairs = append(txtPairs, "ts="+strconv.FormatInt(ann.Timestamp, 10))
 	}
 	if ann.AuthProof != "" {
 		txtPairs = append(txtPairs, "auth="+ann.AuthProof)
@@ -268,6 +291,11 @@ func DecodeMDNSAnnouncement(pkt []byte, fallbackIP string) (PeerAnnouncement, bo
 				if v := kv["auth"]; v != "" {
 					ann.AuthProof = v
 				}
+				if v := kv["ts"]; v != "" {
+					if ts, err := strconv.ParseInt(v, 10, 64); err == nil {
+						ann.Timestamp = ts
+					}
+				}
 				if !ttlSet {
 					ann.TTL = ttl
 					ttlSet = true
@@ -293,19 +321,7 @@ func DecodeMDNSAnnouncement(pkt []byte, fallbackIP string) (PeerAnnouncement, bo
 	if ann.Host == "" {
 		ann.Host = "127.0.0.1"
 	}
-	if ann.Transport == "" {
-		ann.Transport = "http"
-	}
-	if ann.Endpoint == "" {
-		if ann.Transport == "sse" {
-			ann.Endpoint = "/sse"
-		} else {
-			ann.Endpoint = "/mcp"
-		}
-	}
-	if ann.Cluster == "" {
-		ann.Cluster = "default"
-	}
+	ann.ApplyDefaults()
 	return ann, true
 }
 

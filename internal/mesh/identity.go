@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // HopHeader carries the comma-separated chain of Cell IDs traversed by an HTTP/SSE request.
@@ -78,23 +80,57 @@ func AppendHop(hops []string, selfID string) []string {
 	return next
 }
 
-// ComputeAuthProof generates a truncated HMAC-SHA256 cluster membership proof for mDNS TXT
-// broadcasts so peers can verify shared-secret membership without ever broadcasting the
-// raw authentication token over LAN multicast.
-func ComputeAuthProof(secret, cellID, cluster string, port int) string {
+// MaxProofSkew bounds how far an announcement timestamp may differ from the receiver's clock.
+const MaxProofSkew = 2 * time.Minute
+
+// ComputeAuthProof generates a truncated HMAC-SHA256 cluster membership proof for an mDNS
+// announcement. It covers every field a receiver uses to build the peer connection (host,
+// port, endpoint, transport), the hierarchy role, TTL and a timestamp, so a captured
+// announcement cannot be re-pointed elsewhere or replayed indefinitely. The raw token is
+// never broadcast.
+func ComputeAuthProof(secret string, ann PeerAnnouncement) string {
 	if secret == "" {
 		return ""
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = fmt.Fprintf(mac, "%s|%s|%d", cellID, cluster, port)
+	fields := []string{
+		"cell-mcp-mdns-v2",
+		ann.CellID,
+		strings.ToLower(ann.Cluster),
+		strings.ToLower(ann.Role),
+		strings.ToLower(ann.Transport),
+		ann.Host,
+		strconv.Itoa(ann.Port),
+		ann.Endpoint,
+		strconv.FormatUint(uint64(ann.TTL), 10),
+		strconv.FormatInt(ann.Timestamp, 10),
+	}
+	var lenBuf [4]byte
+	for _, f := range fields {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(f)))
+		_, _ = mac.Write(lenBuf[:])
+		_, _ = mac.Write([]byte(f))
+	}
 	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
 
-// VerifyAuthProof verifies a peer's mDNS HMAC-SHA256 proof in constant time.
-func VerifyAuthProof(secret, cellID, cluster string, port int, proof string) bool {
+// VerifyAuthProof verifies a peer announcement's HMAC-SHA256 proof in constant time and
+// rejects announcements whose timestamp is missing or outside MaxProofSkew of now.
+// An empty secret disables verification (insecure mesh mode; see config validation).
+func VerifyAuthProof(secret string, ann PeerAnnouncement, now time.Time) bool {
 	if secret == "" {
 		return true
 	}
-	expected := ComputeAuthProof(secret, cellID, cluster, port)
-	return hmac.Equal([]byte(expected), []byte(proof))
+	if ann.Timestamp <= 0 || ann.AuthProof == "" {
+		return false
+	}
+	skew := now.Sub(time.Unix(ann.Timestamp, 0))
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > MaxProofSkew {
+		return false
+	}
+	expected := ComputeAuthProof(secret, ann)
+	return hmac.Equal([]byte(expected), []byte(ann.AuthProof))
 }

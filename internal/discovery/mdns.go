@@ -150,7 +150,7 @@ func (p *MDNSProvider) handleAnnouncement(ctx context.Context, ann mesh.PeerAnno
 	if !strings.EqualFold(ann.Cluster, p.meshCfg.Cluster) {
 		return
 	}
-	if !mesh.VerifyAuthProof(p.meshCfg.AuthToken, ann.CellID, ann.Cluster, ann.Port, ann.AuthProof) {
+	if !mesh.VerifyAuthProof(p.meshCfg.AuthToken, ann, time.Now()) {
 		p.logger.Warn("rejected mDNS peer with invalid cluster auth proof", "peer_id", ann.CellID)
 		return
 	}

@@ -374,10 +374,9 @@ func (c *Cell) AnnouncePeer(ctx context.Context, boundAddr string) error {
 		Port:      port,
 		Endpoint:  c.cfg.Upstream.Endpoint,
 		Version:   c.cfg.Cell.Version,
-		AuthProof: mesh.ComputeAuthProof(c.cfg.Mesh.AuthToken, c.cfg.Cell.ID, c.cfg.Mesh.Cluster, port),
 	}
 
-	announcer := mesh.NewAnnouncer(ann, c.cfg.Mesh.MDNS.AnnounceInterval, tr, c.logger)
+	announcer := mesh.NewAnnouncer(ann, c.cfg.Mesh.AuthToken, c.cfg.Mesh.MDNS.AnnounceInterval, tr, c.logger)
 	if err := announcer.Start(ctx); err != nil {
 		return err
 	}
