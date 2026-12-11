@@ -101,6 +101,7 @@ type Cell struct {
 	server           *mcp.Server
 	reg              *registry.Registry
 	dataPlane        *dataplane.Store
+	sessionOwners    sessionOwners
 	metrics          *toolMetrics
 	policy           *toolPolicy
 	embedder         registry.Embedder
@@ -734,6 +735,7 @@ func (c *Cell) onOrganelleDisconnect(serverName string) {
 
 func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	start := time.Now()
+	ctx = c.withDataOwner(ctx, req)
 
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
@@ -758,7 +760,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	}
 
 	// Zero-Copy Data Plane: dereference any `cell-ref://` handles directly before calling downstream.
-	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
+	resolvedArgs, err := c.resolveToolArgs(ctx, rawArgs, entry.Tool.InputSchema)
 	if err != nil {
 		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return toolErrorResult(err), nil
@@ -782,7 +784,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	}
 
 	// Zero-Copy Data Plane: spill bulky outputs (>= threshold) into compact Handle Cards.
-	return c.maybeSpillToolResult(qualifiedName, res), nil
+	return c.maybeSpillToolResult(ctx, qualifiedName, res), nil
 }
 
 func (c *Cell) routeResourceRead(ctx context.Context, qualifiedURI string, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {

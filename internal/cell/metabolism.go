@@ -340,12 +340,13 @@ func (c *Cell) handleExecuteTool(ctx context.Context, req *mcp.CallToolRequest) 
 	}
 
 	forwarded := &mcp.CallToolRequest{
+		Session: req.Session,
 		Params: &mcp.CallToolParamsRaw{
 			Name:      in.Name,
 			Arguments: in.Arguments,
 		},
 	}
-	return c.routeToolCall(ctx, in.Name, forwarded)
+	return c.routeToolCall(c.withDataOwner(ctx, req), in.Name, forwarded)
 }
 
 type bindToolsInput struct {
