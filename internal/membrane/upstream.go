@@ -37,6 +37,7 @@ type UpstreamOptions struct {
 	RegisterFunc    func(srv config.ServerConfig, ttl time.Duration) error
 	UnregisterFunc  func(name string) error
 	RetryFunc       func(name string) error
+	EventsFunc      func(window time.Duration, limit int) any
 	SearchToolsFunc func(ctx context.Context, query string, limit int) any
 	CallToolFunc    func(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error)
 	OnListen        func(boundAddr string)
@@ -167,6 +168,43 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(opts.HistoryFunc(window))
+	})
+
+	// Recent activity (breaker, reconnects, registrations, routing changes): GET /api/v1/events?window=<s>&limit=<n>
+	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		var window time.Duration
+		limit := 0
+		if raw := q.Get("window"); raw != "" {
+			secs, err := strconv.Atoi(raw)
+			if err != nil || secs < 0 {
+				http.Error(w, "window must be a non-negative number of seconds", http.StatusBadRequest)
+				return
+			}
+			window = time.Duration(secs) * time.Second
+		}
+		if raw := q.Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				http.Error(w, "limit must be a non-negative integer", http.StatusBadRequest)
+				return
+			}
+			limit = n
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if opts.EventsFunc == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"events": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(opts.EventsFunc(window, limit))
 	})
 
 	// Active Network Self-Registration API: POST /api/v1/register, DELETE /api/v1/register/{name}

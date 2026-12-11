@@ -41,6 +41,7 @@ type OrganelleStatus struct {
 	LastError     string               `json:"last_error,omitempty"`
 	LastSyncedAt  time.Time            `json:"last_synced_at,omitempty"`
 	NextRetryAt   *time.Time           `json:"next_retry_at,omitempty"`
+	LeaseEndsAt   *time.Time           `json:"lease_ends_at,omitempty"`
 	Breaker       health.BreakerStats  `json:"breaker"`
 }
 
@@ -50,6 +51,7 @@ type TransportFactory func(cfg config.ServerConfig, cellID string, logger *slog.
 type organelleCallbacks struct {
 	onSync       func(serverName string, tools []*mcp.Tool, resources []*mcp.Resource, prompts []*mcp.Prompt)
 	onDisconnect func(serverName string)
+	onEvent      func(serverName, kind, text string)
 }
 
 // Organelle supervises a single downstream MCP server with circuit breaking,
@@ -283,12 +285,21 @@ func (o *Organelle) supervise(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			o.breaker.RecordFailure()
+			opened := o.breaker.RecordFailure()
 			o.setState(StateIsolated, err.Error())
 			o.logger.Warn("failed to connect to downstream server", "attempt", attempt+1, "err", err)
+			switch {
+			case opened:
+				o.emit(EventKindBreaker, fmt.Sprintf("circuit opened after %d failed connection attempts: %v", o.breaker.Stats().ConsecutiveFailures, err))
+			case attempt == 0:
+				o.emit(EventKindRestart, fmt.Sprintf("could not connect: %v", err))
+			default:
+				o.emit(EventKindRestart, fmt.Sprintf("reconnect attempt %d failed: %v", attempt+1, err))
+			}
 
 			if o.healthCfg.Restart.MaxRetries > 0 && attempt+1 >= o.healthCfg.Restart.MaxRetries {
 				o.logger.Error("downstream server exhausted max retries; stopping organelle", "max_retries", o.healthCfg.Restart.MaxRetries)
+				o.emit(EventKindRestart, fmt.Sprintf("stopped after %d failed attempts; it will not reconnect on its own", attempt+1))
 				return
 			}
 
@@ -308,6 +319,7 @@ func (o *Organelle) supervise(ctx context.Context) {
 
 		if err := o.syncCapabilities(ctx, session); err != nil {
 			o.logger.Warn("initial capability sync failed; reconnecting", "err", err)
+			o.emit(EventKindRestart, fmt.Sprintf("connected but could not list capabilities: %v", err))
 			o.teardownSession(session, sessionCancel, err.Error())
 			o.incrementRestarts()
 			if !o.waitRetry(ctx, o.backoff.Next(attempt)) {
@@ -318,6 +330,8 @@ func (o *Organelle) supervise(ctx context.Context) {
 		}
 
 		o.setState(StateHealthy, "")
+		o.emit(EventKindHealth, fmt.Sprintf("connected with %d tools, %d resources, %d prompts",
+			o.toolCountSnapshot(), o.resourceCountSnapshot(), o.promptCountSnapshot()))
 		o.logger.Info("downstream organelle healthy",
 			"tools", o.toolCountSnapshot(),
 			"resources", o.resourceCountSnapshot(),
@@ -335,9 +349,11 @@ func (o *Organelle) supervise(ctx context.Context) {
 		o.breaker.ForceOpen()
 		o.setState(StateIsolated, reason)
 		o.incrementRestarts()
+		o.emit(EventKindBreaker, "connection lost, circuit opened: "+reason)
 
 		if o.healthCfg.Restart.MaxRetries > 0 && attempt+1 >= o.healthCfg.Restart.MaxRetries {
 			o.logger.Error("downstream server exhausted max retries after disconnect", "max_retries", o.healthCfg.Restart.MaxRetries)
+			o.emit(EventKindRestart, "stopped after too many reconnects; it will not reconnect on its own")
 			return
 		}
 
@@ -435,9 +451,15 @@ func (o *Organelle) monitorSession(ctx context.Context, session *mcp.ClientSessi
 				if opened || errors.Is(err, mcp.ErrConnectionClosed) {
 					return fmt.Sprintf("health ping failed: %v", err)
 				}
+				if o.Status().State != StateDegraded {
+					o.emit(EventKindHealth, fmt.Sprintf("health ping failed, marked degraded: %v", err))
+				}
 				o.setState(StateDegraded, err.Error())
 			} else {
 				o.breaker.RecordSuccess()
+				if o.Status().State == StateDegraded {
+					o.emit(EventKindHealth, "health ping succeeded again, back to healthy")
+				}
 				o.setState(StateHealthy, "")
 			}
 		}
@@ -571,6 +593,12 @@ func (o *Organelle) setState(state OrganelleState, lastErr string) {
 	o.state = state
 	if lastErr != "" || state == StateHealthy {
 		o.lastErr = lastErr
+	}
+}
+
+func (o *Organelle) emit(kind, text string) {
+	if o.callbacks.onEvent != nil {
+		o.callbacks.onEvent(o.cfg.Name, kind, text)
 	}
 }
 

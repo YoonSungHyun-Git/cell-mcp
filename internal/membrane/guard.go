@@ -35,7 +35,7 @@ func newRequestGuard(listenAddr string, allowedHosts, allowedOrigins []string) *
 				g.allowedHosts[h] = true
 			}
 		}
-	case isLoopbackListenAddr(listenAddr):
+	case IsLoopbackListenAddr(listenAddr):
 		for _, h := range []string{"localhost", "127.0.0.1", "::1"} {
 			g.allowedHosts[h] = true
 		}
@@ -116,7 +116,8 @@ func normalizeHostName(hostport string) string {
 	return strings.TrimSuffix(strings.Trim(h, "[]"), ".")
 }
 
-func isLoopbackListenAddr(addr string) bool {
+// IsLoopbackListenAddr reports whether addr (host:port or host) names a loopback interface.
+func IsLoopbackListenAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
 		host = strings.TrimSpace(addr)

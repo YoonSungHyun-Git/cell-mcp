@@ -2,6 +2,7 @@ package cell
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -144,6 +145,48 @@ func (c *Cell) sampleHistory(now time.Time) {
 	p.ZeroCopyHops = dp.TotalZeroCopyTransfers
 
 	c.history.add(p, c.metrics.totals())
+	c.watchErrors(now)
+}
+
+// watchErrors records an Errors event when a server's failure rate over the last minute
+// crosses errorWatchOn, and another when it falls back under errorWatchOff.
+func (c *Cell) watchErrors(now time.Time) {
+	snap := c.metrics.Snapshot()
+	totals := make(map[string][2]uint64, len(snap.Servers))
+	lastErr := map[string]string{}
+	for _, s := range snap.Servers {
+		totals[s.Server] = [2]uint64{s.Calls, s.Errors}
+	}
+	for _, t := range snap.Tools {
+		if t.LastError != "" && t.Server != "" {
+			if _, ok := lastErr[t.Server]; !ok {
+				lastErr[t.Server] = t.LastError
+			}
+		}
+	}
+	for _, ch := range c.errWatch.observe(now, totals) {
+		pct := 0.0
+		if ch.calls > 0 {
+			pct = 100 * float64(ch.errors) / float64(ch.calls)
+		}
+		if ch.failing {
+			text := fmt.Sprintf("%.0f%% of calls failed in the last minute (%d of %d)", pct, ch.errors, ch.calls)
+			if e := lastErr[ch.server]; e != "" {
+				text += ": " + truncateText(e, 160)
+			}
+			c.recordEvent(EventKindErrors, ch.server, text)
+		} else {
+			c.recordEvent(EventKindErrors, ch.server, fmt.Sprintf("error rate back to %.0f%% in the last minute", pct))
+		}
+	}
+}
+
+func truncateText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func (c *Cell) runHistorySampler(ctx context.Context) {

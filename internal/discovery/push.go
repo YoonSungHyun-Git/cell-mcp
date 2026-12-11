@@ -90,6 +90,17 @@ func (p *PushProvider) Register(srv config.ServerConfig, ttl time.Duration) erro
 	return nil
 }
 
+// ExpiresAt reports when a registration lease ends. ok is false for unknown or persistent entries.
+func (p *PushProvider) ExpiresAt(name string) (expires time.Time, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, found := p.entries[name]
+	if !found || e.expiresAt.IsZero() {
+		return time.Time{}, false
+	}
+	return e.expiresAt, true
+}
+
 // Unregister immediately removes a dynamically registered MCP server.
 func (p *PushProvider) Unregister(name string) error {
 	p.mu.Lock()

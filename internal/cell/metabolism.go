@@ -126,6 +126,7 @@ func (c *Cell) reconcileExposedTools() {
 			"catalog_tools", len(all),
 			"exposed_tools", len(c.exposedTools),
 		)
+		c.recordEvent(EventKindRouting, "", fmt.Sprintf("catalog has %d tools, switched from %s to %s mode", len(all), prevMode, effectiveMode))
 	}
 }
 
