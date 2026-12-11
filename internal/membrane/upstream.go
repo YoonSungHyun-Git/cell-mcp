@@ -18,6 +18,10 @@ import (
 	"github.com/cell-mcp/cell-mcp/internal/mesh"
 )
 
+// ErrConflict marks registration requests that clash with an existing server owned by
+// another (equally or more trusted) discovery source.
+var ErrConflict = errors.New("server name conflict")
+
 // UpstreamOptions configures the upstream Cell Membrane listener and gateway control plane.
 type UpstreamOptions struct {
 	Config          config.UpstreamConfig
@@ -151,7 +155,11 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
 		if err := opts.RegisterFunc(req.ServerConfig, ttl); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrConflict) {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

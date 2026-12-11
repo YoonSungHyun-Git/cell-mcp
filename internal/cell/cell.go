@@ -396,6 +396,10 @@ func (c *Cell) RegisterServer(srv config.ServerConfig, ttl time.Duration) error 
 	if c.pushProvider == nil {
 		return fmt.Errorf("push registration provider not initialized")
 	}
+	// Reject synchronously so API callers see the conflict instead of a silent no-op.
+	if org := c.getOrganelle(srv.Name); org != nil && org.source != c.pushProvider.Name() {
+		return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srv.Name, org.source)
+	}
 	return c.pushProvider.Register(srv, ttl)
 }
 
@@ -532,6 +536,17 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 		if existing.cfg.Equal(srvCfg) {
 			c.mu.Unlock()
 			return nil
+		}
+		// A source may only replace a same-named server it owns, or one from a less trusted source.
+		if existing.source != source && sourceTrustTier(source) <= sourceTrustTier(existing.source) {
+			owner := existing.source
+			c.mu.Unlock()
+			c.logger.Warn("rejected downstream server name conflict",
+				"server", srvCfg.Name,
+				"source", source,
+				"existing_source", owner,
+			)
+			return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srvCfg.Name, owner)
 		}
 		c.mu.Unlock()
 		existing.Stop()
@@ -855,4 +870,20 @@ func normalizeEndpointURL(raw string) string {
 	s = strings.TrimRight(s, "/")
 	s = strings.ReplaceAll(s, "://localhost:", "://127.0.0.1:")
 	return s
+}
+
+// sourceTrustTier ranks discovery sources. A server name owned by one source can only be
+// taken over by a strictly more trusted source, so network-discovered or self-registered
+// servers can never replace servers defined in local configuration.
+func sourceTrustTier(source string) int {
+	switch source {
+	case "static", "filewatch", "manual":
+		return 3 // operator configuration
+	case "mcp-json", "plugindir":
+		return 2 // local files
+	case "docker", "portscan", "mdns":
+		return 1 // network discovery
+	default:
+		return 0 // remote self-registration (register-api) and unknown sources
+	}
 }
