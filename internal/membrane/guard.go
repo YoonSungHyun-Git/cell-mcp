@@ -1,6 +1,8 @@
 package membrane
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"mime"
 	"net"
 	"net/http"
@@ -125,4 +127,11 @@ func isLoopbackListenAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// newCSPNonce returns a random base64 nonce for the dashboard's inline script.
+func newCSPNonce() string {
+	var b [18]byte
+	_, _ = rand.Read(b[:])
+	return base64.StdEncoding.EncodeToString(b[:])
 }

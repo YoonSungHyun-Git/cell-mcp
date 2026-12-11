@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -696,6 +697,7 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 	if org := c.getOrganelle(serverName); org != nil {
 		tags = org.cfg.Tags
 	}
+	tools = c.filterValidTools(serverName, tools)
 	c.reg.ReplaceServerToolsWithTags(serverName, tags, tools)
 	c.reconcileExposedTools()
 
@@ -720,6 +722,28 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 			return c.routePromptGet(ctx, e.QualifiedName, req)
 		})
 	}
+}
+
+// validToolNameRe bounds downstream tool names to a conservative character set
+// (MCP tool-name guidance plus ':' and '/'), so names that are later embedded in
+// qualified names, logs and the dashboard cannot carry quotes, markup or whitespace.
+var validToolNameRe = regexp.MustCompile(`^[A-Za-z0-9_.:/-]{1,128}$`)
+
+// filterValidTools drops downstream tools whose names fall outside validToolNameRe.
+func (c *Cell) filterValidTools(serverName string, tools []*mcp.Tool) []*mcp.Tool {
+	out := tools[:0:0]
+	for _, t := range tools {
+		if t == nil || !validToolNameRe.MatchString(t.Name) {
+			name := ""
+			if t != nil {
+				name = t.Name
+			}
+			c.logger.Warn("ignoring downstream tool with invalid name", "server", serverName, "tool", fmt.Sprintf("%q", name))
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 func (c *Cell) onOrganelleDisconnect(serverName string) {
