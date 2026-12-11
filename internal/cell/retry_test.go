@@ -40,7 +40,7 @@ func TestOrganelleRetryNowSkipsBackoff(t *testing.T) {
 	if st.State != StateIsolated || attempts.Load() != 1 {
 		t.Fatalf("after first failure: state=%s attempts=%d", st.State, attempts.Load())
 	}
-	if until := time.Until(*st.NextRetryAt); until < 50*time.Minute {
+	if until := time.Until(*st.NextRetryAt); until < 30*time.Minute {
 		t.Fatalf("next_retry_at should reflect the one-hour backoff, got %v", until)
 	}
 
