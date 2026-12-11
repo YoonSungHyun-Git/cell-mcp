@@ -6,6 +6,8 @@ Single-binary Go gateway that discovers MCP servers running locally, in Docker/W
 
 It also includes a **Zero-Copy Data Plane (`cell-ref://`)** so large tool outputs do not have to round-trip through the LLM context window when passing data from one MCP server to another—without modifying existing MCP servers.
 
+![cell-mcp dashboard: two servers that need attention flagged at the top, summary figures, how many tools clients see, and the servers table](docs/images/dashboard.png)
+
 ---
 
 ## Problem
@@ -18,11 +20,13 @@ Running more than a handful of MCP servers usually hits three issues:
 
 `cell-mcp` handles these at the gateway layer in a ~15MB static binary with no external database or runtime dependencies.
 
+![Token savings: the tool list sent to clients shrinks from 24.9 KB to 4.8 KB (−81%), and a 3,000-row tool result shrinks from 530 KB to a 1.5 KB handle card (−99.7%)](docs/images/token-savings.svg)
+
 ---
 
 ## Architecture
 
-cell-mcp sits between your MCP clients and every MCP server it finds. Each server runs under its own supervisor with a circuit breaker, a router decides how many tool schemas clients see, and a zero-copy data plane keeps large tool results out of the LLM context. On a 3,000-row test run, the LLM saw about 900 B instead of 476 KB.
+cell-mcp sits between your MCP clients and every MCP server it finds. Each server runs under its own supervisor with a circuit breaker, a router decides how many tool schemas clients see, and a zero-copy data plane keeps large tool results out of the LLM context.
 
 See [docs/architecture.md](docs/architecture.md) for the system diagram, the data plane flow with measured savings, and the source layout. An interactive diagram is in [docs/architecture.html](docs/architecture.html).
 
