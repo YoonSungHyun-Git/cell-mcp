@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -20,6 +21,9 @@ const (
 )
 
 const defaultEventCapacity = 500
+
+// dataPlaneToolCount is the number of cell__ref_* tools registered when the data plane is on.
+const dataPlaneToolCount = 4
 
 // ActivityEvent is one notable change in the gateway: a breaker opening, a reconnect,
 // a server joining or leaving, a routing mode switch, and so on.
@@ -96,6 +100,13 @@ func (l *eventLog) snapshot(window time.Duration, limit int) ActivitySnapshot {
 		}
 	}
 	return out
+}
+
+func countPhrase(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // recordEvent appends an activity event and mirrors it to the debug log.

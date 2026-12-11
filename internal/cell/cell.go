@@ -58,6 +58,7 @@ type StatusSnapshot struct {
 	EffectiveRoutingMode config.RoutingMode `json:"effective_routing_mode"`
 	TotalTools           int                `json:"total_tools"`
 	ExposedTools         int                `json:"exposed_tools"`
+	ClientTools          int                `json:"client_tools"` // tools/list size seen by MCP clients, gateway tools included
 	TotalResources       int                `json:"total_resources"`
 	TotalPrompts         int                `json:"total_prompts"`
 	DataPlane            dataplane.Stats    `json:"dataplane"`
@@ -723,6 +724,7 @@ func (c *Cell) Status() StatusSnapshot {
 		EffectiveRoutingMode: c.effectiveRoutingModeSnapshot(),
 		TotalTools:           tools,
 		ExposedTools:         c.exposedToolsCountSnapshot(),
+		ClientTools:          c.clientToolCountSnapshot(),
 		TotalResources:       resources,
 		TotalPrompts:         prompts,
 		DataPlane:            c.dataPlane.Stats(),

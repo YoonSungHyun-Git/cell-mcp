@@ -85,6 +85,24 @@
     </div>
   </section>
 
+  <section class="panel pad clients" aria-labelledby="ctxTitle">
+    <div class="clients-text">
+      <h2 id="ctxTitle">What clients see</h2>
+      <p class="clients-lead" id="ctxLead"></p>
+      <p class="muted small" id="ctxSub"></p>
+    </div>
+    <div class="clients-meter" id="ctxMeter">
+      <div class="dp-row small muted"><span>Catalog size</span><span class="v" id="ctxSize"></span></div>
+      <div class="cat-track" id="ctxTrack" role="img"><span class="cat-fill" id="ctxFill"></span><span class="cat-mark" id="ctxMark"></span></div>
+      <div class="cat-label small muted"><span id="ctxMarkLabel"></span></div>
+    </div>
+    <div class="clients-saved">
+      <div class="muted small">Tokens kept out of context</div>
+      <div class="dp-big"><span id="ctxSaved">–</span> <span class="muted small">est.</span></div>
+      <div class="muted small">Smaller tool list and spilled results</div>
+    </div>
+  </section>
+
   <div class="cols">
     <section class="panel col-main" aria-labelledby="ovSrvTitle">
       <div class="panel-head">
@@ -113,6 +131,26 @@
         <h2 id="slowTitle">Slowest tools <span class="muted h-sub" id="slowSub"></span></h2>
         <div class="slow-list" id="slowList"></div>
         <a href="#tools" class="link small">All tool metrics</a>
+      </section>
+    </div>
+  </div>
+
+  <div class="cols">
+    <section class="panel col-main" aria-labelledby="actTitle">
+      <div class="panel-head">
+        <h2 id="actTitle">Activity <span class="muted h-sub" id="actSub">last hour</span></h2>
+        <button type="button" class="link-btn" id="actMore" aria-expanded="false">Show all</button>
+      </div>
+      <ol class="activity" id="actList" aria-live="off"></ol>
+    </section>
+    <div class="col-side">
+      <section class="panel pad" aria-labelledby="meshTitle">
+        <h2 id="meshTitle">Mesh</h2>
+        <dl class="kv" id="meshFacts"></dl>
+      </section>
+      <section class="panel pad" aria-labelledby="accTitle">
+        <h2 id="accTitle">Access and policy</h2>
+        <dl class="kv" id="accFacts"></dl>
       </section>
     </div>
   </div>

@@ -158,3 +158,36 @@ func TestDiscoveryEventKinds(t *testing.T) {
 	}
 	_ = discovery.EventAdded
 }
+
+func TestClientToolCountMatchesToolsList(t *testing.T) {
+	for _, mode := range []config.RoutingMode{config.RoutingModeDirect, config.RoutingModeMeta} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cfg := config.Default()
+			cfg.Routing.Mode = mode
+			c, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverT, clientT := mcp.NewInMemoryTransports()
+			ss, err := c.Server().Connect(ctx, serverT, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			cs, err := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "0"}, nil).Connect(ctx, clientT, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+			res, err := cs.ListTools(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.Status().ClientTools; got != len(res.Tools) {
+				t.Fatalf("client_tools=%d, tools/list has %d", got, len(res.Tools))
+			}
+		})
+	}
+}

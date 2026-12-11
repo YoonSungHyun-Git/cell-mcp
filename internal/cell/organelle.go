@@ -330,8 +330,8 @@ func (o *Organelle) supervise(ctx context.Context) {
 		}
 
 		o.setState(StateHealthy, "")
-		o.emit(EventKindHealth, fmt.Sprintf("connected with %d tools, %d resources, %d prompts",
-			o.toolCountSnapshot(), o.resourceCountSnapshot(), o.promptCountSnapshot()))
+		o.emit(EventKindHealth, "connected with "+countPhrase(o.toolCountSnapshot(), "tool")+", "+
+			countPhrase(o.resourceCountSnapshot(), "resource")+", "+countPhrase(o.promptCountSnapshot(), "prompt"))
 		o.logger.Info("downstream organelle healthy",
 			"tools", o.toolCountSnapshot(),
 			"resources", o.resourceCountSnapshot(),
@@ -598,7 +598,7 @@ func (o *Organelle) setState(state OrganelleState, lastErr string) {
 
 func (o *Organelle) emit(kind, text string) {
 	if o.callbacks.onEvent != nil {
-		o.callbacks.onEvent(o.cfg.Name, kind, text)
+		o.callbacks.onEvent(o.cfg.Name, kind, truncateText(text, 240))
 	}
 }
 

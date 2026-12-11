@@ -23,6 +23,8 @@ const ui = {
   tab: 'overview',
   filter: 'all',
   registerOpen: '',
+  events: [],
+  eventsAll: false,
   metricsServer: '',
   tools: [],
   selected: null,
@@ -52,6 +54,30 @@ function minutesLabel(sec) {
   if (sec >= 270) return 'last 5 min';
   if (sec >= 90) return 'last ' + Math.round(sec / 60) + ' min';
   return 'last ' + Math.max(1, Math.round(sec)) + ' s';
+}
+// Build versions already carry a leading v (v1.4.1); add one only to a bare number.
+function versionText(v) {
+  if (!v) return 'version unknown';
+  return /^\d/.test(v) ? 'v' + v : v;
+}
+
+function durationText(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return sec + ' s';
+  const m = Math.floor(sec / 60);
+  if (m < 60) return m + ' min';
+  const hrs = Math.floor(m / 60);
+  if (hrs < 24) return hrs + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+  const d = Math.floor(hrs / 24);
+  return d + ' d' + (hrs % 24 ? ' ' + (hrs % 24) + ' h' : '');
+}
+// Live relative time: the text is rewritten every second by tickCountdowns.
+function liveTime(kind, ts, prefix) {
+  const n = h('span');
+  n.dataset.live = kind;
+  n.dataset.ts = String(ts);
+  n.dataset.prefix = prefix || '';
+  return n;
 }
 function stateNode(state) {
   const s = knownState(state);
@@ -171,6 +197,9 @@ function serverRows() {
     const row = {
       name: o.name, state: knownState(o.state), tools: o.tool_count || 0, source: o.source || 'static',
       peer: !!o.is_peer, transport: o.transport, restarts: o.restarts || 0,
+      resources: o.resource_count || 0, prompts: o.prompt_count || 0,
+      synced: o.last_synced_at && !o.last_synced_at.startsWith('0001') ? Date.parse(o.last_synced_at) : 0,
+      lease: o.lease_ends_at ? Date.parse(o.lease_ends_at) : 0,
       breaker: o.breaker || {}, lastError: o.last_error || '', nextRetry: o.next_retry_at ? Date.parse(o.next_retry_at) : 0,
       p95: since[o.name] ? since[o.name].p95_latency_ms : null,
       sinceCalls: since[o.name] ? since[o.name].calls : 0,
@@ -221,7 +250,8 @@ function worstTool(server) {
 // ---------- header ----------
 function renderHeader() {
   const s = ui.status;
-  $('cellMeta').textContent = [s.cell_id || s.cell_name, 'v' + (s.version || '?'), location.host].filter(Boolean).join(' · ');
+  $('cellMeta').textContent = [s.cell_id || s.cell_name, versionText(s.version), location.host,
+    s.uptime_seconds !== undefined ? 'up ' + durationText(s.uptime_seconds) : ''].filter(Boolean).join(' · ');
   document.title = 'cell-mcp · ' + (s.cell_name || s.cell_id || 'gateway');
 }
 function renderUpdated() {
@@ -428,7 +458,7 @@ function meterNode(used, max, tall) {
 }
 function renderDataPlaneSummary() {
   const dp = ui.status.dataplane || {};
-  const sig = [dp.used_bytes, dp.max_bytes, dp.used_disk_bytes, dp.max_disk_bytes, dp.active_blobs, dp.disk_blobs, dp.estimated_tokens_saved, dp.enabled];
+  const sig = [dp.used_bytes, dp.max_bytes, dp.used_disk_bytes, dp.max_disk_bytes, dp.active_blobs, dp.disk_blobs, dp.total_blobs_stored, dp.enabled];
   if (!changed('dpSummary', sig)) return;
   document.querySelectorAll('[data-dp-summary]').forEach(box => {
     box.replaceChildren();
@@ -456,9 +486,214 @@ function renderDataPlaneSummary() {
       return b;
     };
     nums.appendChild(numBlock('Active handles', Charts.num(dp.active_blobs || 0), dp.disk_blobs ? '(' + dp.disk_blobs + ' on disk)' : ''));
-    nums.appendChild(numBlock('Tokens kept out of context', Charts.num(dp.estimated_tokens_saved || 0), 'est.'));
+    nums.appendChild(numBlock('Spilled results', Charts.num(dp.total_blobs_stored || 0), ''));
     box.appendChild(nums);
   });
+}
+
+// ---------- what clients see ----------
+const MODE_TEXT = { direct: 'direct', auto: 'auto', meta: 'meta', semantic: 'semantic' };
+function renderClients() {
+  const s = ui.status;
+  const acc = s.access || {};
+  const hidden = acc.hidden_by_policy || 0;
+  const total = Math.max(0, (s.total_tools || 0) - hidden);
+  const servers = (s.organelles || []).filter(o => o.tool_count > 0).length;
+  const clientTools = s.client_tools !== undefined ? s.client_tools : s.exposed_tools;
+  const set = MODE_TEXT[s.routing_mode] || 'auto';
+  const eff = MODE_TEXT[s.effective_routing_mode] || set;
+  const thr = acc.meta_threshold || 0;
+  const sig = [total, hidden, servers, clientTools, set, eff, thr, s.total_resources, s.total_prompts, (s.dataplane || {}).estimated_tokens_saved];
+  if (!changed('clients', sig)) return;
+
+  const lead = $('ctxLead');
+  lead.replaceChildren();
+  const compressed = eff === 'meta' || eff === 'semantic';
+  lead.appendChild(document.createTextNode(plural(total, 'tool') + ' from ' + plural(servers, 'server') + ' reach clients as '));
+  lead.appendChild(h('b', null, plural(clientTools, compressed ? 'gateway tool' : 'tool')));
+  lead.appendChild(document.createTextNode(compressed
+    ? '. Clients find a tool with search_tools and call it through execute_tool.'
+    : '. Each downstream tool is listed directly, next to the gateway\'s own tools.'));
+
+  let routing = 'Routing is set to ' + set;
+  if (set === 'auto' && thr) {
+    routing += compressed
+      ? ' and switched to ' + eff + ' when the catalog passed ' + thr + ' tools.'
+      : ' and stays direct until the catalog passes ' + thr + ' tools.';
+  } else if (set !== eff) {
+    routing += ' and is running in ' + eff + ' mode.';
+  } else {
+    routing += '.';
+  }
+  const extras = [];
+  if (s.total_resources) extras.push(plural(s.total_resources, 'resource'));
+  if (s.total_prompts) extras.push(plural(s.total_prompts, 'prompt'));
+  $('ctxSub').textContent = routing + (extras.length ? ' Also exposed: ' + extras.join(' and ') + '.' : '') +
+    (hidden ? ' ' + plural(hidden, 'more tool is', 'more tools are') + ' hidden by policy.' : '');
+
+  const meter = $('ctxMeter');
+  meter.classList.toggle('hidden', !(set === 'auto' && thr));
+  if (set === 'auto' && thr) {
+    const scale = Math.max(thr * 2, total * 1.15, 1);
+    $('ctxSize').textContent = plural(total, 'tool');
+    $('ctxFill').style.width = Math.min(100, (total / scale) * 100).toFixed(1) + '%';
+    const markPct = ((thr / scale) * 100).toFixed(1) + '%';
+    $('ctxMark').style.left = markPct;
+    const lbl = $('ctxMarkLabel');
+    lbl.textContent = 'meta from ' + thr;
+    lbl.style.left = markPct;
+    $('ctxTrack').setAttribute('aria-label', total + ' tools; the gateway switches to meta mode at ' + thr);
+  }
+  $('ctxSaved').textContent = Charts.num(((s.dataplane || {}).estimated_tokens_saved) || 0);
+}
+
+// ---------- activity, mesh, access ----------
+const EVENT_TONE = { Breaker: 'bad', Errors: 'bad', Restart: 'warn', Health: 'warn' };
+async function refreshEvents() {
+  try {
+    const r = await api('/api/v1/events?window=3600&limit=100');
+    if (!r.ok) return;
+    const data = await r.json();
+    ui.events = data.events || [];
+    renderActivity();
+  } catch (e) { /* the status poll reports connectivity */ }
+}
+// Fold runs of reconnect failures for the same server into the newest one, even when
+// other servers' events sit in between. Any other event for that server ends the run.
+function groupEvents(events) {
+  const out = [];
+  const open = {};
+  events.forEach(e => {
+    const repeat = e.kind === 'Restart' && /^(reconnect attempt|could not connect)/.test(e.text);
+    const key = e.server || '';
+    if (repeat && open[key] !== undefined) {
+      const head = out[open[key]];
+      head.folded = (head.folded || 0) + 1;
+      head.since = e.ts;
+      return;
+    }
+    out.push(Object.assign({}, e));
+    if (repeat && /^reconnect attempt/.test(e.text)) open[key] = out.length - 1;
+    else delete open[key];
+  });
+  return out;
+}
+function renderActivity() {
+  const grouped = groupEvents(ui.events);
+  const list = ui.eventsAll ? grouped : grouped.slice(0, 8);
+  const sig = [ui.eventsAll, list.map(e => [e.seq, e.folded]), grouped.length];
+  if (!changed('activity', sig)) return;
+  const ol = $('actList');
+  ol.replaceChildren();
+  if (!list.length) {
+    const li = h('li');
+    li.appendChild(h('span', 'empty', 'Nothing happened in the last hour.'));
+    ol.appendChild(li);
+  }
+  list.forEach(e => {
+    const li = h('li');
+    const t = h('time', 'act-time', Charts.clock(Date.parse(e.ts)));
+    t.dateTime = e.ts;
+    t.title = new Date(e.ts).toLocaleString();
+    li.appendChild(t);
+    const kind = Object.prototype.hasOwnProperty.call(EVENT_TONE, e.kind) && /failed|opened|lost|stopped|degraded/.test(e.text)
+      ? EVENT_TONE[e.kind] : '';
+    li.appendChild(h('span', 'act-kind' + (kind ? ' ' + kind : ''), e.kind));
+    const cell = h('div', 'act-cell');
+    const txt = h('span', 'act-text');
+    if (e.server) {
+      txt.appendChild(h('b', null, e.server));
+      txt.appendChild(document.createTextNode(' '));
+    }
+    txt.appendChild(document.createTextNode(e.text));
+    txt.title = (e.server ? e.server + ' ' : '') + e.text;
+    cell.appendChild(txt);
+    if (e.folded) cell.appendChild(h('div', 'act-note', plural(e.folded, 'earlier failed attempt') + ' since ' + Charts.clock(Date.parse(e.since))));
+    li.appendChild(cell);
+    ol.appendChild(li);
+  });
+  const more = $('actMore');
+  more.classList.toggle('hidden', grouped.length <= 8);
+  more.textContent = ui.eventsAll ? 'Show fewer' : 'Show all ' + grouped.length;
+  more.setAttribute('aria-expanded', String(ui.eventsAll));
+  $('actSub').textContent = 'last hour' + (ui.events.length >= 100 ? ' · newest 100' : '');
+}
+
+function factList(dl, rows) {
+  dl.replaceChildren();
+  rows.forEach(([k, v]) => {
+    dl.appendChild(h('dt', null, k));
+    const dd = h('dd');
+    (Array.isArray(v) ? v : [v]).forEach(part => dd.appendChild(typeof part === 'string' ? document.createTextNode(part) : part));
+    dl.appendChild(dd);
+  });
+}
+function codeList(items) {
+  const out = [];
+  items.forEach((it, i) => {
+    if (i) out.push(', ');
+    out.push(h('code', 'mono', it));
+  });
+  return out;
+}
+const ROLE_TEXT = {
+  hub: 'Hub · absorbs peer and leaf cells',
+  peer: 'Peer · announces itself and absorbs other cells by ID order',
+  leaf: 'Leaf · announces itself, absorbs no other cells',
+};
+function renderMesh() {
+  const m = ui.status.mesh || {};
+  const peers = (ui.status.organelles || []).filter(o => o.is_peer);
+  if (!changed('mesh', [m, peers.map(p => [p.name, p.state])])) return;
+  const dl = $('meshFacts');
+  if (!m.enabled) {
+    factList(dl, [['Mesh', 'Off. This cell does not announce itself or absorb other cells.']]);
+    return;
+  }
+  let peerText = [String(peers.length)];
+  peers.slice(0, 5).forEach(p => {
+    peerText.push(' · ');
+    peerText.push(h('code', 'mono', p.name));
+    peerText.push(' ' + (STATE_LABEL[knownState(p.state)] || p.state).toLowerCase());
+  });
+  if (peers.length > 5) peerText.push(' · ' + (peers.length - 5) + ' more');
+  factList(dl, [
+    ['Cluster', m.cluster ? [h('code', 'mono', m.cluster)] : 'default'],
+    ['This cell', ROLE_TEXT[m.role] || String(m.role || 'peer')],
+    ['Discovery', m.mdns_enabled ? 'mDNS on' : 'mDNS off'],
+    ['Loop guard', 'Max ' + plural(m.max_hops || 0, 'hop')],
+    ['Peers', peerText],
+  ]);
+}
+function renderAccess() {
+  const a = ui.status.access;
+  const dl = $('accFacts');
+  if (!a) { if (changed('access', null)) factList(dl, [['Access', 'Not reported by this gateway version.']]); return; }
+  if (!changed('access', a)) return;
+  const origins = a.allowed_origins || [];
+  let browsers;
+  if (origins.length === 1 && origins[0] === '*') browsers = 'Any origin (check turned off)';
+  else if (origins.length) browsers = ['Same origin and '].concat(codeList(origins));
+  else browsers = 'Same origin only';
+  let token;
+  if (a.token_required) token = 'Required for every API endpoint';
+  else if (a.allow_unauthenticated_control) token = 'Not set · control endpoints open without a token';
+  else token = 'Not set · tool calls and registration are turned off';
+  const policy = [];
+  if ((a.policy_allow || []).length) policy.push('Allow ', ...codeList(a.policy_allow));
+  if ((a.policy_deny || []).length) { if (policy.length) policy.push(' · '); policy.push('Deny ', ...codeList(a.policy_deny)); }
+  if (policy.length) policy.push(' · ');
+  policy.push('read-only ' + (a.policy_read_only ? 'on' : 'off'));
+  const rows = [
+    ['Listening', [h('code', 'mono', a.address || '?'), a.loopback ? ' · this machine only' : ' · reachable from the network']],
+    ['Token', token],
+    ['Browsers', browsers],
+  ];
+  const hosts = a.allowed_hosts || [];
+  if (hosts.length) rows.push(['Host names', hosts.length === 1 && hosts[0] === '*' ? 'Any (check turned off)' : codeList(hosts)]);
+  rows.push(['Policy', policy]);
+  rows.push(['Hidden', a.hidden_by_policy ? plural(a.hidden_by_policy, 'tool') + ' blocked by policy' : 'No tools blocked by policy']);
+  factList(dl, rows);
 }
 
 // ---------- servers table (shared by Overview and Servers) ----------
@@ -493,7 +728,7 @@ function renderServerTables(rows) {
   document.querySelectorAll('[data-servers-table]').forEach(table => {
     const where = table.dataset.serversTable;
     const list = where === 'overview' ? shown.slice(0, OVERVIEW_ROWS) : shown;
-    const sig = list.map(r => [r.name, r.state, r.tools, r.source, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls]);
+    const sig = list.map(r => [r.name, r.state, r.tools, r.resources, r.source, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
     if (!changed('tbl-' + where, [ui.filter, rows.length, sig])) return;
     table.replaceChildren();
     const thead = h('thead');
@@ -521,17 +756,18 @@ function renderServerTables(rows) {
       const th = h('th');
       th.scope = 'row';
       th.appendChild(h('div', 'srv-name', r.name));
-      const sub = [r.peer ? 'Peer cell' : '', plural(r.tools, 'tool'), r.transport].filter(Boolean).join(' · ');
-      th.appendChild(h('div', 'srv-sub', sub));
+      const sub = [r.peer ? 'Peer cell' : '', plural(r.tools, 'tool'), r.resources ? plural(r.resources, 'resource') : '', r.transport].filter(Boolean).join(' · ');
+      const subEl = h('div', 'srv-sub', sub);
+      if (r.lease) {
+        subEl.appendChild(document.createTextNode(' · '));
+        subEl.appendChild(liveTime('lease', r.lease));
+      }
+      th.appendChild(subEl);
       tr.appendChild(th);
 
       const st = h('td');
       st.appendChild(stateNode(r.state));
-      if (r.state === 'isolated' || r.state === 'connecting') {
-        const breaker = r.breaker.state === 'open' ? 'breaker open' : r.breaker.state === 'half_open' ? 'breaker testing' : '';
-        const extra = [breaker, r.restarts ? plural(r.restarts, 'restart') : ''].filter(Boolean).join(' · ');
-        if (extra) st.appendChild(h('span', 'state-sub', extra));
-      }
+      st.appendChild(stateDetail(r));
       tr.appendChild(st);
       tr.appendChild(h('td', 'muted', r.source));
       tr.appendChild(h('td', 'num', r.rate === null ? '–' : r.rate < 10 && r.rate > 0 ? r.rate.toFixed(1) : Charts.num(r.rate)));
@@ -562,6 +798,7 @@ function renderServerTables(rows) {
     });
     table.appendChild(tbody);
   });
+  tickCountdowns();
   const foot = $('ovSrvFoot');
   foot.replaceChildren();
   if (shown.length > OVERVIEW_ROWS) {
@@ -571,6 +808,26 @@ function renderServerTables(rows) {
     foot.appendChild(a);
   }
   $('srvSub').textContent = rows.length ? plural(rows.length, 'server') + ' · rates over the ' + minutesLabel(WINDOW_S) : '';
+}
+
+// Second line under a server's state: why it is in that state, or when it last synced.
+function stateDetail(r) {
+  const sub = h('span', 'state-sub');
+  const restarts = r.restarts ? plural(r.restarts, 'restart') : '';
+  if (r.state === 'healthy') {
+    if (r.synced) sub.appendChild(liveTime('ago', r.synced, 'Synced '));
+    return sub;
+  }
+  const parts = [];
+  if (r.nextRetry && r.nextRetry > Date.now()) parts.push(liveTime('retry', r.nextRetry, 'Retry in '));
+  else if (r.breaker.state === 'open') parts.push(document.createTextNode('Breaker open'));
+  else if (r.breaker.state === 'half_open') parts.push(document.createTextNode('Breaker half-open'));
+  if (restarts) parts.push(document.createTextNode(restarts));
+  parts.forEach((p, i) => {
+    if (i) sub.appendChild(document.createTextNode(' · '));
+    sub.appendChild(p);
+  });
+  return sub;
 }
 
 function renderRegisterSlots() {
@@ -946,11 +1203,12 @@ function renderAll() {
   const rows = serverRows();
   renderAttention(rows);
   renderStrip(rows);
+  renderClients();
   renderServerControls(rows);
   renderServerTables(rows);
   renderRegisterSlots();
   renderDataPlaneSummary();
-  if (ui.tab === 'overview') { renderCallsChart(); renderSlowest(); }
+  if (ui.tab === 'overview') { renderCallsChart(); renderSlowest(); renderActivity(); renderMesh(); renderAccess(); }
   if (ui.tab === 'tools') { renderToolsHeader(); renderToolList(); renderMetricsTable(); renderToolLatency(); }
   if (ui.tab === 'dataplane') renderDataPlaneView();
 }
@@ -959,6 +1217,17 @@ function tickCountdowns() {
   document.querySelectorAll('[data-retry-at]').forEach(el => {
     const sec = Math.round((Number(el.dataset.retryAt) - Date.now()) / 1000);
     el.textContent = sec > 0 ? 'next retry in ' + (sec >= 120 ? Math.round(sec / 60) + ' min' : sec + ' s') : 'retrying now';
+  });
+  document.querySelectorAll('[data-live]').forEach(el => {
+    const delta = (Number(el.dataset.ts) - Date.now()) / 1000;
+    const kind = el.dataset.live;
+    if (kind === 'ago') {
+      el.textContent = el.dataset.prefix + (-delta < 45 ? 'just now' : durationText(-delta) + ' ago');
+    } else if (kind === 'retry') {
+      el.textContent = delta >= 1 ? el.dataset.prefix + durationText(Math.ceil(delta)) : 'Retrying now';
+    } else if (kind === 'lease') {
+      el.textContent = delta > 0 ? 'lease ends in ' + durationText(delta) : 'lease expired';
+    }
   });
 }
 
@@ -971,7 +1240,7 @@ function showTab() {
     if (a.dataset.tab === ui.tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   closeMenus();
-  ['calls', 'slow', 'mem', 'toolLat', 'metrics', 'toolList', 'facts'].forEach(k => { ui.memo[k] = null; });
+  ['calls', 'slow', 'mem', 'toolLat', 'metrics', 'toolList', 'facts', 'activity', 'mesh', 'access'].forEach(k => { ui.memo[k] = null; });
   if (ui.tab === 'tools' && !ui.tools.length) refreshTools();
   renderAll();
 }
@@ -1126,7 +1395,7 @@ $('btnSaveToken').addEventListener('click', () => {
   renderTokenButton();
   closePopovers();
   ui.memo = {};
-  refreshStatus(); refreshHistory(true); refreshTools();
+  refreshStatus(); refreshHistory(true); refreshTools(); refreshEvents();
 });
 $('btnClearToken').addEventListener('click', () => {
   sessionStorage.removeItem('cell_mcp_token');
@@ -1156,6 +1425,7 @@ $('toolList').addEventListener('click', ev => {
   if (b) selectTool(b.dataset.tool);
 });
 $('rToggleJson').addEventListener('click', toggleJson);
+$('actMore').addEventListener('click', () => { ui.eventsAll = !ui.eventsAll; renderActivity(); });
 $('rRun').addEventListener('click', runTool);
 $('rForm').addEventListener('keydown', ev => {
   if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); runTool(); }
@@ -1166,7 +1436,7 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => { ['calls', 'mem', 'toolLat'].forEach(k => { ui.memo[k] = null; }); renderAll(); }, 150);
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshStatus(); refreshHistory(true); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshStatus(); refreshHistory(true); refreshEvents(); } });
 
 // ---------- start ----------
 $('epMCP').textContent = location.origin + '/mcp';
@@ -1176,6 +1446,7 @@ renderTokenButton();
 showTab();
 refreshStatus();
 refreshHistory(true);
+refreshEvents();
 setInterval(() => { renderUpdated(); tickCountdowns(); }, 1000);
 setInterval(() => {
   if (document.hidden) return;
@@ -1183,4 +1454,5 @@ setInterval(() => {
   refreshStatus();
   if (ui.ticks % 100 === 0) refreshHistory(true);
   else if (ui.ticks % 3 === 0) refreshHistory(false);
+  if (ui.ticks % 3 === 1 && ui.tab === 'overview') refreshEvents();
 }, 3000);
