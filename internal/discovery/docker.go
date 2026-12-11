@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // DockerPortMapping represents a published port on a Docker container.

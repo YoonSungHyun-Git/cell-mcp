@@ -8,8 +8,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/protocol"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/protocol"
 )
 
 // ToolEntry maps a merged namespaced tool to its owning downstream server.

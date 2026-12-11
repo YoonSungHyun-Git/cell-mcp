@@ -118,7 +118,7 @@ These defaults changed in the security hardening release. Each item lists how to
 | mDNS announcements use a new signed format that includes a timestamp; peers reject announcements more than 2 minutes off their clock. | Proof covered only cell ID, cluster and port. | Upgrade all mesh nodes together and keep their clocks in sync (NTP). Older and newer nodes do not see each other over mDNS. Explicit `mesh.peers` entries are unaffected. |
 | The Docker image still runs `-auto -addr 0.0.0.0:8080`, so it now needs a token. | Started without a token. | Pass `-e CELL_AUTH_TOKEN=<secret>` (see [Docker](#docker)). |
 | Browser requests with an `Origin` header that does not match the gateway's own origin get `403` on every endpoint (including `/mcp` and `/sse`). | No Origin check. | Add trusted web origins to `upstream.allowed_origins` (e.g. `["https://my-ui.example"]`), or `["*"]` to disable the check. Clients that send no `Origin` (MCP SDKs, CLI tools, curl) are unaffected. |
-| `cell-ref://` handles belong to the client session that created them. Other sessions cannot list, inspect, transform, pipe or pass them to tools. Handle IDs are now 32 hex characters. A Streamable HTTP client that reconnects gets a new session and cannot use handles from the old one. stdio and legacy SSE connections each get their own scope, and calls through `POST /api/v1/tools/call` share one separate scope. | Any client could list and use any handle. | No setting restores sharing. Keep using a handle in the session that created it, or re-run the producing tool after reconnecting. Handles still expire after `dataplane.ttl`; the memory and disk limits are shared by all sessions. |
+| `cell-ref://` handles belong to the client session that created them. Other sessions cannot list, inspect, transform, pipe or pass them to tools, and `cell__ref_list` reports usage for the calling session only. Handle IDs are now 32 hex characters. A Streamable HTTP client that reconnects gets a new session and cannot use handles from the old one. stdio and legacy SSE connections each get their own scope, and calls through `POST /api/v1/tools/call` share one separate scope. | Any client could list and use any handle. | No setting restores sharing. Keep using a handle in the session that created it, or re-run the producing tool after reconnecting. Handles still expire after `dataplane.ttl`; the memory and disk limits are shared by all sessions. |
 
 Example:
 
@@ -176,6 +176,12 @@ Requires Go 1.25+.
 ```bash
 go build -o bin/cell-mcp ./cmd/cell-mcp
 go build -o bin/mock-mcp ./cmd/mock-mcp
+```
+
+Or install with `go install` (releases after v1.4.0; earlier tags used a different module path):
+
+```bash
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
 ### Docker

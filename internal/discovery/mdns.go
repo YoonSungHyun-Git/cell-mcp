@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/mesh"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/mesh"
 )
 
 // MDNSProvider discovers sibling Cell-MCP peer hubs on the local network via RFC 6762 mDNS
@@ -19,6 +19,10 @@ type MDNSProvider struct {
 	meshCfg    config.MeshConfig
 	transport  mesh.PacketTransport
 	logger     *slog.Logger
+
+	// lastSigned holds the newest accepted signed-announcement timestamp per peer cell ID.
+	// It is only touched from the single receive loop goroutine.
+	lastSigned map[string]int64
 }
 
 // NewMDNSProvider constructs a Phase 4 P2P mDNS discovery provider.
@@ -154,6 +158,10 @@ func (p *MDNSProvider) handleAnnouncement(ctx context.Context, ann mesh.PeerAnno
 		p.logger.Warn("rejected mDNS peer with invalid cluster auth proof", "peer_id", ann.CellID)
 		return
 	}
+	if p.meshCfg.AuthToken != "" && !p.acceptSignedTimestamp(ann.CellID, ann.Timestamp, time.Now()) {
+		p.logger.Warn("rejected replayed mDNS announcement older than the last one accepted", "peer_id", ann.CellID)
+		return
+	}
 	if !p.shouldAttachPeer(ann) {
 		return
 	}
@@ -207,6 +215,29 @@ func (p *MDNSProvider) handleAnnouncement(ctx context.Context, ann mesh.PeerAnno
 		}:
 		}
 	}
+}
+
+// acceptSignedTimestamp rejects a signed announcement whose timestamp is older than the newest
+// one already accepted from the same cell, so a captured announcement or goodbye cannot be
+// replayed inside the MaxProofSkew window to roll a peer back or detach it. Entries older than
+// twice the skew window are pruned: such timestamps already fail VerifyAuthProof.
+func (p *MDNSProvider) acceptSignedTimestamp(cellID string, ts int64, now time.Time) bool {
+	if p.lastSigned == nil {
+		p.lastSigned = make(map[string]int64)
+	}
+	if last, ok := p.lastSigned[cellID]; ok && ts < last {
+		return false
+	}
+	p.lastSigned[cellID] = ts
+	if len(p.lastSigned) > 64 {
+		cutoff := now.Add(-2 * mesh.MaxProofSkew).Unix()
+		for id, seen := range p.lastSigned {
+			if seen < cutoff {
+				delete(p.lastSigned, id)
+			}
+		}
+	}
+	return true
 }
 
 // shouldAttachPeer enforces a loop-free P2P hierarchy:

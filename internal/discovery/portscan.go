@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 // PortScanProvider probes configured hosts, CIDR subnets, or auto-detected local LAN /24
@@ -74,10 +74,10 @@ func (p *PortScanProvider) loop(ctx context.Context, ports []int, out chan<- Eve
 	// localhost & WSL/Docker ports are discovered within ~3s without waiting for
 	// hundreds of LAN IPs to time out.
 	var (
-		stateMu   sync.Mutex
-		localRes  = make(map[string]discoveredEndpoint)
-		lanRes    = make(map[string]discoveredEndpoint)
-		emitted   = make(map[string]config.ServerConfig)
+		stateMu  sync.Mutex
+		localRes = make(map[string]discoveredEndpoint)
+		lanRes   = make(map[string]discoveredEndpoint)
+		emitted  = make(map[string]config.ServerConfig)
 	)
 
 	publish := func() {

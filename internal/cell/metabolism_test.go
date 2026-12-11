@@ -11,8 +11,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 func newLargeCatalogServer(name string, totalTools int) *mcp.Server {
@@ -145,9 +145,9 @@ func TestCellMetaModeContextCompressionAndExecuteTool(t *testing.T) {
 	var searchPayload struct {
 		TotalCatalogTools int `json:"total_catalog_tools"`
 		Matches           []struct {
-			Name        string `json:"name"`
+			Name        string  `json:"name"`
 			Score       float64 `json:"score"`
-			InputSchema any    `json:"input_schema"`
+			InputSchema any     `json:"input_schema"`
 		} `json:"matches"`
 	}
 	if err := json.Unmarshal([]byte(searchRes.Content[0].(*mcp.TextContent).Text), &searchPayload); err != nil {

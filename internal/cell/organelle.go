@@ -11,9 +11,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/config"
-	"github.com/cell-mcp/cell-mcp/internal/health"
-	"github.com/cell-mcp/cell-mcp/internal/membrane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/health"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/membrane"
 )
 
 // OrganelleState represents the operational lifecycle of a managed downstream MCP server.

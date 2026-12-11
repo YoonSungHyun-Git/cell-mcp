@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cell-mcp/cell-mcp/internal/dataplane"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/dataplane"
 )
 
 func TestScopedStoreIsolatesOwners(t *testing.T) {
@@ -53,5 +53,27 @@ func TestHandleIDsAreLongAndUnique(t *testing.T) {
 			t.Fatalf("duplicate handle id %q", b.ID)
 		}
 		seen[b.ID] = true
+	}
+}
+
+// ViewStats must count only the view's own handles, so one session cannot observe another's usage.
+func TestViewStatsCountsOnlyOwnHandles(t *testing.T) {
+	root := dataplane.NewStore(dataplane.StoreConfig{Enabled: true, MaxMemoryBytes: 1 << 20})
+	defer root.Close()
+	a := root.Scoped("session:a")
+	b := root.Scoped("session:b")
+
+	a.Put("tool", []byte(strings.Repeat("a", 100)), "")
+	a.Put("tool", []byte(strings.Repeat("a", 50)), "")
+	b.Put("tool", []byte(strings.Repeat("b", 7)), "")
+
+	if st := a.ViewStats(); st.ActiveBlobs != 2 || st.UsedBytes != 150 || st.MaxBytes != 1<<20 {
+		t.Errorf("session a stats = %+v, want 2 blobs / 150 bytes / shared max", st)
+	}
+	if st := b.ViewStats(); st.ActiveBlobs != 1 || st.UsedBytes != 7 {
+		t.Errorf("session b stats = %+v, want 1 blob / 7 bytes", st)
+	}
+	if st := root.Scoped("session:c").ViewStats(); st.ActiveBlobs != 0 || st.UsedBytes != 0 {
+		t.Errorf("empty session stats = %+v, want zero usage", st)
 	}
 }

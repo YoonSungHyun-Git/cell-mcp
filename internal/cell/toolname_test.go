@@ -11,8 +11,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/cell-mcp/cell-mcp/internal/cell"
-	"github.com/cell-mcp/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
 
 func TestDownstreamToolsWithInvalidNamesAreNotAbsorbed(t *testing.T) {
