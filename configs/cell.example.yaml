@@ -2,7 +2,7 @@
 cell:
   id: "cell-local-01"
   name: "local-cell-hub"
-  version: "0.1.0"
+  # version: "" # Reported to clients as serverInfo.version. Defaults to the binary version.
   log_level: "info"
   expose_cell_tools: true # Exposes built-in `cell__status` diagnostics tool
 

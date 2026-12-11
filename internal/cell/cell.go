@@ -141,6 +141,9 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 	if err := cfg.ValidateExposure(); err != nil {
 		return nil, err
 	}
+	if cfg.Cell.Version == "" {
+		cfg.Cell.Version = "dev"
+	}
 
 	c := &Cell{
 		cfg:              cfg,

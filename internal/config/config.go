@@ -326,7 +326,7 @@ func Default() *CellConfig {
 		Cell: CellIdentityConfig{
 			ID:       generateCellID(),
 			Name:     "cell-mcp",
-			Version:  "0.1.0",
+			Version:  "", // cmd/cell-mcp fills in the binary version; cell.New falls back to "dev"
 			LogLevel: "info",
 		},
 		Upstream: UpstreamConfig{

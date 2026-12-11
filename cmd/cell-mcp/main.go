@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -15,7 +16,21 @@ import (
 	"github.com/cell-mcp/cell-mcp/internal/config"
 )
 
-var version = "1.2.0-zerocopy"
+// version is set at release build time with -ldflags "-X main.version=vX.Y.Z".
+// When empty, binaryVersion falls back to the module version recorded by `go install`.
+var version = ""
+
+// binaryVersion returns the version this binary was built as: the ldflags value, else the
+// module version from build info (set by `go install module@vX.Y.Z`), else "dev".
+func binaryVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	var (
@@ -48,7 +63,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Printf("cell-mcp %s\n", version)
+		fmt.Printf("cell-mcp %s\n", binaryVersion())
 		return
 	}
 
@@ -64,6 +79,11 @@ func main() {
 		}
 	} else {
 		cfg = config.Default()
+	}
+	// cell.version (reported to clients as serverInfo.version and in mDNS announcements)
+	// follows the binary version unless the config file sets it explicitly.
+	if cfg.Cell.Version == "" {
+		cfg.Cell.Version = binaryVersion()
 	}
 
 	// Apply zero-config auto gateway preset first so explicit flags can still override it.
