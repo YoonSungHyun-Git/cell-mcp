@@ -93,7 +93,13 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 
 ### Transport Multiplexing, Observability & Web Dashboard
 - Serves both **Streamable HTTP (`/mcp`)** and **Legacy SSE (`/sse`)** on the same HTTP port, bridging legacy SSE servers to Streamable HTTP-only clients. `-auto` binds to `127.0.0.1:8080` by default. Binding to loopback alone does not stop web pages in your browser from reaching the gateway, so requests are also checked by Host and Origin (see [Security Defaults](#security-defaults)).
-- Built-in dashboard at `http://127.0.0.1:8080/` shows absorbed servers, discovery sources, circuit breaker states, searchable tool catalog, live tool tester, zero-copy token savings, per-tool call/error/latency metrics, and `sessionStorage`-backed Bearer token auth.
+- Built-in dashboard at `http://127.0.0.1:8080/` (no external assets, works offline) shows:
+  - KPI tiles with one-hour sparklines: healthy servers, calls per minute, 5-minute error rate, p95 latency, and estimated tokens saved.
+  - Server health: a state breakdown bar, one tile per server (state, circuit breaker, restarts, discovery source, last error), a star topology of the gateway, its servers and peer cells, and servers by discovery source.
+  - Traffic: calls and errors per 10-second sample over the last hour, a latency histogram (all tools or one tool) with p50/p95 markers, and calls and errors per server.
+  - Zero-copy data plane: memory and disk quota gauges, memory use over time, and blob/transfer counters.
+  - A searchable tool catalog with a live tester, a sortable per-tool metrics table, and `sessionStorage`-backed Bearer token auth.
+- `/status` includes latency histograms, p50/p95/p99 estimates (from fixed buckets) and per-server totals. `GET /api/v1/metrics/history[?window=<seconds>]` returns up to one hour of 10-second samples, kept in memory and reset on restart. Both use the same Bearer token as the rest of the API.
 
 ### Context Optimization, Access Policy & Fault Isolation
 - **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting.
