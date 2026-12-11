@@ -22,4 +22,6 @@ COPY --from=builder /out/cell-mcp /cell-mcp
 EXPOSE 8080
 
 ENTRYPOINT ["/cell-mcp"]
+# Listening on 0.0.0.0 requires a bearer token: run with -e CELL_AUTH_TOKEN=<secret>.
+# Startup is refused without it (override with -insecure-no-auth only on isolated networks).
 CMD ["-auto", "-addr", "0.0.0.0:8080"]

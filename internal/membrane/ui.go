@@ -59,14 +59,14 @@ const dashboardHTML = `<!DOCTYPE html>
     <span>Streamable HTTP: <code id="epMCP"></code></span>
     <span>Legacy SSE: <code id="epSSE"></code></span>
     <span>Register API: <code>POST /api/v1/register</code></span>
-    <button onclick="toggleAuthBar()" style="padding:3px 8px;">Auth</button>
+    <button id="btnAuth" style="padding:3px 8px;">Auth</button>
   </div>
 </header>
 <div id="authBar" style="display:none; padding:10px 24px; background:#141e36; border-bottom:1px solid var(--border); gap:8px; align-items:center; flex-wrap:wrap;">
   <span class="muted">Bearer Token (required when auth_token is set):</span>
   <input id="authInput" type="password" placeholder="Paste bearer token..." style="min-width:240px;" />
-  <button onclick="saveToken()">Save</button>
-  <button class="danger" onclick="clearToken()">Clear</button>
+  <button id="btnSaveToken">Save</button>
+  <button id="btnClearToken" class="danger">Clear</button>
   <span id="authMsg" class="muted"></span>
 </div>
 <main>
@@ -85,7 +85,7 @@ const dashboardHTML = `<!DOCTYPE html>
         <input id="regName" placeholder="Server name (e.g. weather)" />
         <input id="regURL" placeholder="http://192.168.1.50:8081/mcp" />
         <select id="regTransport"><option value="http">http</option><option value="sse">sse</option></select>
-        <button onclick="registerServer()">+ Absorb</button>
+        <button id="btnRegister">+ Absorb</button>
       </div>
       <table>
         <thead><tr><th>Server</th><th>Source</th><th>State</th><th>Tools</th><th>Breaker</th><th></th></tr></thead>
@@ -96,14 +96,14 @@ const dashboardHTML = `<!DOCTYPE html>
     <div class="card">
       <h2>Unified Tool Catalog &amp; Live Tester</h2>
       <div class="row">
-        <input id="toolQuery" placeholder="Search tools by intent or keyword (BM25 + N-gram)..." oninput="refreshTools()" />
-        <button onclick="refreshTools()">Search</button>
+        <input id="toolQuery" placeholder="Search tools by intent or keyword (BM25 + N-gram)..." />
+        <button id="btnSearch">Search</button>
       </div>
       <div class="tool-list" id="toolList"></div>
       <div id="tester" style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px; display:none;">
         <div class="row">
           <strong id="selTool" style="font-family:monospace; color:var(--accent);"></strong>
-          <button onclick="invokeSelected()">Run Tool</button>
+          <button id="btnInvoke">Run Tool</button>
         </div>
         <textarea id="toolArgs" rows="3" style="width:100%; font-family:monospace; font-size:12px;">{}</textarea>
         <pre id="toolOut">Ready.</pre>
@@ -189,7 +189,7 @@ const dashboardHTML = `<!DOCTYPE html>
           '<td><span class="badge st-' + esc(o.state) + '">' + esc(o.state) + '</span>' + (o.restarts ? '<div class="muted">restarts: ' + o.restarts + '</div>' : '') + '</td>' +
           '<td>' + o.tool_count + '</td>' +
           '<td>' + esc(o.breaker ? o.breaker.state : '-') + '</td>' +
-          '<td><button class="danger" onclick="removeServer(\'' + esc(o.name) + '\')">Detach</button></td>' +
+          '<td><button class="danger" data-detach="' + esc(o.name) + '">Detach</button></td>' +
           '</tr>'
         ).join('');
       }
@@ -228,7 +228,7 @@ const dashboardHTML = `<!DOCTYPE html>
         return;
       }
       el.innerHTML = items.map(t =>
-        '<div class="tool-item" onclick="selectTool(\'' + esc(t.name) + '\')">' +
+        '<div class="tool-item" data-tool="' + esc(t.name) + '">' +
         '<div class="tool-name">' + esc(t.name) + (t.score ? ' <span class="muted">(' + t.score + ')</span>' : '') + '</div>' +
         '<div class="tool-desc">' + esc(t.description || '') + '</div>' +
         '</div>'
@@ -286,6 +286,24 @@ const dashboardHTML = `<!DOCTYPE html>
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
+
+  // Event wiring: no inline handlers, so the dashboard runs under a nonce-based CSP and
+  // server-provided names are only ever read back from data-* attributes, never evaluated.
+  document.getElementById('btnAuth').addEventListener('click', () => toggleAuthBar());
+  document.getElementById('btnSaveToken').addEventListener('click', saveToken);
+  document.getElementById('btnClearToken').addEventListener('click', clearToken);
+  document.getElementById('btnRegister').addEventListener('click', registerServer);
+  document.getElementById('btnSearch').addEventListener('click', refreshTools);
+  document.getElementById('btnInvoke').addEventListener('click', invokeSelected);
+  document.getElementById('toolQuery').addEventListener('input', refreshTools);
+  document.getElementById('serversBody').addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-detach]');
+    if (btn) removeServer(btn.dataset.detach);
+  });
+  document.getElementById('toolList').addEventListener('click', ev => {
+    const item = ev.target.closest('[data-tool]');
+    if (item) selectTool(item.dataset.tool);
+  });
 
   refreshStatus();
   refreshTools();

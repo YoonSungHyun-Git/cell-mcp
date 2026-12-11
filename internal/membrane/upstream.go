@@ -18,6 +18,10 @@ import (
 	"github.com/cell-mcp/cell-mcp/internal/mesh"
 )
 
+// ErrConflict marks registration requests that clash with an existing server owned by
+// another (equally or more trusted) discovery source.
+var ErrConflict = errors.New("server name conflict")
+
 // UpstreamOptions configures the upstream Cell Membrane listener and gateway control plane.
 type UpstreamOptions struct {
 	Config          config.UpstreamConfig
@@ -99,8 +103,15 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(dashboardHTML))
+		nonce := newCSPNonce()
+		h := w.Header()
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; "+
+			"connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		_, _ = w.Write([]byte(strings.Replace(dashboardHTML, "<script>", `<script nonce="`+nonce+`">`, 1)))
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +145,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !controlAllowed(w, opts.Config) || !requireJSON(w, r) {
+			return
+		}
 		if opts.RegisterFunc == nil {
 			http.Error(w, "registration not enabled", http.StatusNotImplemented)
 			return
@@ -148,7 +162,11 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
 		if err := opts.RegisterFunc(req.ServerConfig, ttl); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrConflict) {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -166,6 +184,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		}
 		if r.Method != http.MethodDelete {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !controlAllowed(w, opts.Config) {
 			return
 		}
 		if opts.UnregisterFunc == nil {
@@ -220,6 +241,9 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !controlAllowed(w, opts.Config) || !requireJSON(w, r) {
+			return
+		}
 		if opts.CallToolFunc == nil {
 			http.Error(w, "tool call not enabled", http.StatusNotImplemented)
 			return
@@ -241,7 +265,19 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 
-	return mux, nil
+	guard := newRequestGuard(opts.Config.Address, opts.Config.AllowedHosts, opts.Config.AllowedOrigins)
+	return guard.wrap(mux), nil
+}
+
+// controlAllowed reports whether state-changing control endpoints (tool execution and
+// server registration) may run. Without auth_token they are disabled unless the operator
+// explicitly opts in with allow_unauthenticated_control.
+func controlAllowed(w http.ResponseWriter, cfg config.UpstreamConfig) bool {
+	if cfg.AuthToken != "" || cfg.AllowUnauthenticatedControl {
+		return true
+	}
+	http.Error(w, "control API disabled: set upstream.auth_token (or -auth-token / CELL_AUTH_TOKEN), or opt in with upstream.allow_unauthenticated_control / -allow-unauthenticated-control", http.StatusForbidden)
+	return false
 }
 
 // ServeUpstream starts the configured upstream transport and blocks until ctx is cancelled
@@ -284,7 +320,7 @@ func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
 			"endpoint", opts.Config.Endpoint,
 		)
 		if opts.Config.AuthToken == "" && isNonLoopbackAddr(ln.Addr().String()) {
-			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token; set upstream.auth_token or -mesh-token for network deployments",
+			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token (insecure_no_auth is set); anyone who can reach this address can use the gateway",
 				"addr", ln.Addr().String(),
 			)
 		}

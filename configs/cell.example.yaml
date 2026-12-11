@@ -14,6 +14,14 @@ upstream:
   endpoint: "/mcp"
   # Optional bearer token (supports ${ENV_VAR} expansion)
   auth_token: "${CELL_AUTH_TOKEN}"
+  # Extra Host header names accepted when bound to loopback (default: localhost, 127.0.0.1, ::1). ["*"] disables.
+  allowed_hosts: []
+  # Extra browser origins allowed besides same-origin (e.g. "https://my-ui.example"). ["*"] disables.
+  allowed_origins: []
+  # Without auth_token, /api/v1/tools/call and /api/v1/register are disabled unless this is true.
+  allow_unauthenticated_control: false
+  # Required to bind a non-loopback address without auth_token (unsafe).
+  insecure_no_auth: false
 
 # Homeostasis: health pings, circuit breaking, and self-healing restarts
 health:
@@ -82,7 +90,8 @@ mesh:
   enabled: false
   cluster: "default"         # Only peers in the same cluster form a mesh
   role: "peer"               # peer | hub (absorbs leaf/peer) | leaf (announces only)
-  auth_token: "${CELL_MESH_TOKEN}" # Shared secret for Bearer auth & HMAC-SHA256 mDNS proofs
+  auth_token: "${CELL_MESH_TOKEN}" # Shared secret for Bearer auth & HMAC-SHA256 mDNS proofs (required for mdns)
+  insecure_no_auth: false    # true accepts unauthenticated mDNS peers (unsafe)
   max_hops: 5                # Prevents transitive routing loops (X-Cell-Hops)
   mdns:
     enabled: false

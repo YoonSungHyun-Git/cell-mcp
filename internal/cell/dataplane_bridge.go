@@ -2,23 +2,87 @@ package cell
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cell-mcp/cell-mcp/internal/dataplane"
 )
 
+type dataOwnerKey struct{}
+
+// sessionOwners assigns a stable, unguessable owner key to each upstream client session.
+// Streamable HTTP sessions have an ID; stdio and legacy SSE sessions do not, so those are
+// keyed by a weak pointer to the session object (which does not keep it alive).
+type sessionOwners struct {
+	mu sync.Mutex
+	m  map[weak.Pointer[mcp.ServerSession]]string
+}
+
+const maxTrackedSessionOwners = 1024
+
+func (s *sessionOwners) ownerFor(ss *mcp.ServerSession) string {
+	if id := ss.ID(); id != "" {
+		return "session:" + id
+	}
+	wp := weak.Make(ss)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = make(map[weak.Pointer[mcp.ServerSession]]string)
+	}
+	if owner, ok := s.m[wp]; ok {
+		return owner
+	}
+	if len(s.m) >= maxTrackedSessionOwners {
+		for k := range s.m {
+			if k.Value() == nil {
+				delete(s.m, k)
+			}
+		}
+	}
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	owner := "conn:" + hex.EncodeToString(b[:])
+	s.m[wp] = owner
+	return owner
+}
+
+// withDataOwner binds the Zero-Copy handle owner (the upstream client session) to ctx,
+// unless an outer handler already did (e.g. execute_tool or cell__ref_pipe forwarding).
+// Calls without a session (the authenticated REST control API) use the empty owner.
+func (c *Cell) withDataOwner(ctx context.Context, req *mcp.CallToolRequest) context.Context {
+	if _, ok := ctx.Value(dataOwnerKey{}).(string); ok {
+		return ctx
+	}
+	owner := ""
+	if req != nil && req.Session != nil {
+		owner = c.sessionOwners.ownerFor(req.Session)
+	}
+	return context.WithValue(ctx, dataOwnerKey{}, owner)
+}
+
+// store returns the Data Plane view for the client session bound to ctx, so handles
+// created by one upstream session cannot be listed or resolved by another.
+func (c *Cell) store(ctx context.Context) *dataplane.Store {
+	owner, _ := ctx.Value(dataOwnerKey{}).(string)
+	return c.dataPlane.Scoped(owner)
+}
+
 // resolveToolArgs dereferences any `cell-ref://<id>[#selector]` handles or `{{cell-ref://...}}`
 // templates inside rawArgs directly from the Zero-Copy Data Plane.
-func (c *Cell) resolveToolArgs(rawArgs json.RawMessage, inputSchema any) (json.RawMessage, error) {
+func (c *Cell) resolveToolArgs(ctx context.Context, rawArgs json.RawMessage, inputSchema any) (json.RawMessage, error) {
 	if c.dataPlane == nil {
 		return rawArgs, nil
 	}
-	resolved, _, err := dataplane.ResolveArguments(c.dataPlane, rawArgs, inputSchema)
+	resolved, _, err := dataplane.ResolveArguments(c.store(ctx), rawArgs, inputSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -27,10 +91,11 @@ func (c *Cell) resolveToolArgs(rawArgs json.RawMessage, inputSchema any) (json.R
 
 // maybeSpillToolResult intercepts bulky downstream tool outputs (>= ThresholdBytes), stores
 // the lossless raw bytes in the Zero-Copy Data Plane, and returns a compact Handle Card to the LLM.
-func (c *Cell) maybeSpillToolResult(qualifiedToolName string, res *mcp.CallToolResult) *mcp.CallToolResult {
+func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName string, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if c.dataPlane == nil || !c.dataPlane.Enabled() || res == nil || res.IsError {
 		return res
 	}
+	store := c.store(ctx)
 	threshold := c.dataPlane.ThresholdBytes()
 
 	spilled := false
@@ -43,7 +108,7 @@ func (c *Cell) maybeSpillToolResult(qualifiedToolName string, res *mcp.CallToolR
 				continue
 			}
 			raw := []byte(cItem.Text)
-			blob, prof := c.dataPlane.PutWithProfile(qualifiedToolName, raw, "")
+			blob, prof := store.PutWithProfile(qualifiedToolName, raw, "")
 			card := dataplane.BuildHandleCard(blob, prof)
 			c.dataPlane.RecordSpillSavings(len(raw), len(card))
 
@@ -55,7 +120,7 @@ func (c *Cell) maybeSpillToolResult(qualifiedToolName string, res *mcp.CallToolR
 				newContents = append(newContents, content)
 				continue
 			}
-			blob, prof := c.dataPlane.PutBinary(qualifiedToolName, cItem.Data, cItem.MIMEType)
+			blob, prof := store.PutBinary(qualifiedToolName, cItem.Data, cItem.MIMEType)
 			card := dataplane.BuildHandleCard(blob, prof)
 			// Base64 overhead on wire is ~4/3 of raw binary length.
 			c.dataPlane.RecordSpillSavings((len(cItem.Data)*4)/3, len(card))
@@ -102,13 +167,14 @@ func (c *Cell) registerDataPlaneTools() {
 			},
 		},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			ctx = c.withDataOwner(ctx, req)
 			var in dataplane.InspectRequest
 			if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
 				if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
 					return toolErrorResult(fmt.Errorf("invalid cell__ref_inspect arguments: %w", err)), nil
 				}
 			}
-			res, err := dataplane.Inspect(c.dataPlane, in)
+			res, err := dataplane.Inspect(c.store(ctx), in)
 			if err != nil {
 				return toolErrorResult(err), nil
 			}
@@ -140,17 +206,18 @@ func (c *Cell) registerDataPlaneTools() {
 			},
 		},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			ctx = c.withDataOwner(ctx, req)
 			var in dataplane.TransformRequest
 			if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
 				if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
 					return toolErrorResult(fmt.Errorf("invalid cell__ref_transform arguments: %w", err)), nil
 				}
 			}
-			trRes, err := dataplane.Transform(c.dataPlane, in)
+			trRes, err := dataplane.Transform(c.store(ctx), in)
 			if err != nil {
 				return toolErrorResult(err), nil
 			}
-			newBlob, prof := c.dataPlane.PutWithProfile("cell__ref_transform", trRes.Data, "application/json")
+			newBlob, prof := c.store(ctx).PutWithProfile("cell__ref_transform", trRes.Data, "application/json")
 			payload := map[string]any{
 				"ref":          newBlob.URI,
 				"input_count":  trRes.InputCount,
@@ -201,10 +268,11 @@ func (c *Cell) registerDataPlaneTools() {
 			Description: "List active Zero-Copy Data Plane handles and live token-savings telemetry.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
-		func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			ctx = c.withDataOwner(ctx, req)
 			raw, _ := json.MarshalIndent(map[string]any{
 				"stats":   c.dataPlane.Stats(),
-				"handles": c.dataPlane.List(),
+				"handles": c.store(ctx).List(),
 			}, "", "  ")
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
 		},
@@ -217,6 +285,7 @@ type pipeStep struct {
 }
 
 func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ctx = c.withDataOwner(ctx, req)
 	var in struct {
 		Steps []pipeStep `json:"steps"`
 	}
@@ -254,13 +323,13 @@ func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mc
 		lastRes = rawRes
 		// Capture step's primary output (text or binary image) into the Data Plane for subsequent steps.
 		if idx < len(in.Steps)-1 {
-			blob := c.storePipeStepOutput(step.Tool, rawRes)
+			blob := c.storePipeStepOutput(ctx, step.Tool, rawRes)
 			stepRefs = append(stepRefs, blob.URI)
 		}
 	}
 
 	// Apply normal spill-to-handle threshold only on the FINAL pipeline output.
-	return c.maybeSpillToolResult(in.Steps[len(in.Steps)-1].Tool, lastRes), nil
+	return c.maybeSpillToolResult(ctx, in.Steps[len(in.Steps)-1].Tool, lastRes), nil
 }
 
 func (c *Cell) callDownstreamRaw(ctx context.Context, qualifiedName string, rawArgs json.RawMessage) (*mcp.CallToolResult, error) {
@@ -282,7 +351,7 @@ func (c *Cell) callDownstreamRaw(ctx context.Context, qualifiedName string, rawA
 		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return nil, err
 	}
-	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
+	resolvedArgs, err := c.resolveToolArgs(ctx, rawArgs, entry.Tool.InputSchema)
 	if err != nil {
 		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return nil, err
@@ -370,17 +439,18 @@ func walkPipePlaceholders(node any, stepRefs []string) any {
 	}
 }
 
-func (c *Cell) storePipeStepOutput(tool string, res *mcp.CallToolResult) *dataplane.Blob {
+func (c *Cell) storePipeStepOutput(ctx context.Context, tool string, res *mcp.CallToolResult) *dataplane.Blob {
+	store := c.store(ctx)
 	if res != nil {
 		for _, content := range res.Content {
 			if img, ok := content.(*mcp.ImageContent); ok && len(img.Data) > 0 {
-				blob, _ := c.dataPlane.PutBinary(tool, img.Data, img.MIMEType)
+				blob, _ := store.PutBinary(tool, img.Data, img.MIMEType)
 				return blob
 			}
 		}
 	}
 	rawText := extractPrimaryText(res)
-	return c.dataPlane.Put(tool, []byte(rawText), "")
+	return store.Put(tool, []byte(rawText), "")
 }
 
 func extractPrimaryText(res *mcp.CallToolResult) string {

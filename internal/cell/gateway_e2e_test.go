@@ -28,6 +28,8 @@ func TestGatewayControlPlaneDualProtocolRegisterDashboardAndToolCall(t *testing.
 	cfg.Upstream = config.UpstreamConfig{
 		Transport: config.TransportHTTP,
 		Endpoint:  "/mcp",
+		// Control API is disabled without a token unless explicitly opted in.
+		AllowUnauthenticatedControl: true,
 	}
 
 	gw, err := cell.New(cfg, cell.WithLogger(quietLogger()))

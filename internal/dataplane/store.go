@@ -44,6 +44,8 @@ type Blob struct {
 	Accesses   int64     `json:"accesses"`
 	Data       []byte    `json:"-"`
 	DiskPath   string    `json:"-"`
+	// Owner scopes the handle to the client session that created it (see Store.Scoped).
+	Owner string `json:"-"`
 }
 
 // ReadBytes returns the raw payload bytes whether stored in RAM or spilled to a temp file.
@@ -88,7 +90,16 @@ type StoreConfig struct {
 
 // Store is a thread-safe, memory- and disk-bounded LRU + TTL store with automatic spill-to-disk
 // for very large payloads.
+//
+// A Store value is a view bound to one owner (client session). Views created with Scoped share
+// the same underlying memory/disk budget, but each only sees and resolves its own handles.
+// The view returned by NewStore has the empty owner.
 type Store struct {
+	*storeCore
+	owner string
+}
+
+type storeCore struct {
 	cfg StoreConfig
 
 	mu            sync.Mutex
@@ -128,13 +139,13 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = 30 * time.Minute
 	}
-	s := &Store{
+	s := &Store{storeCore: &storeCore{
 		cfg:      cfg,
 		items:    make(map[string]*list.Element),
 		lru:      list.New(),
 		spillDir: cfg.SpillDir,
 		closeCh:  make(chan struct{}),
-	}
+	}}
 	if cfg.ReapInterval > 0 {
 		s.reapDone = make(chan struct{})
 		go s.reapLoop(cfg.ReapInterval)
@@ -158,6 +169,17 @@ func (s *Store) reapLoop(interval time.Duration) {
 		}
 	}
 }
+
+// Scoped returns a view of the same store restricted to handles created by owner.
+func (s *Store) Scoped(owner string) *Store {
+	if s == nil {
+		return nil
+	}
+	return &Store{storeCore: s.storeCore, owner: owner}
+}
+
+// Owner returns the owner this view is bound to.
+func (s *Store) Owner() string { return s.owner }
 
 // Enabled reports whether automatic spill-to-handle is enabled.
 func (s *Store) Enabled() bool { return s.cfg.Enabled }
@@ -209,13 +231,11 @@ func (s *Store) PutBinary(sourceTool string, raw []byte, mimeType string) (*Blob
 
 func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, prof Profile) *Blob {
 	sum := sha256.Sum256(raw)
-	id := generateRefID()
 	now := time.Now()
 
 	blob := &Blob{
-		ID:         id,
-		URI:        RefPrefix + id,
 		SourceTool: sourceTool,
+		Owner:      s.owner,
 		Format:     prof.Format,
 		MIMEType:   mimeType,
 		SizeBytes:  len(raw),
@@ -227,6 +247,13 @@ func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, pro
 
 	s.mu.Lock()
 	s.evictExpiredLocked(now)
+
+	id := generateRefID()
+	for _, taken := s.items[id]; taken; _, taken = s.items[id] {
+		id = generateRefID()
+	}
+	blob.ID = id
+	blob.URI = RefPrefix + id
 
 	spilledToDisk := false
 	if s.cfg.DiskSpillBytes > 0 && len(raw) >= s.cfg.DiskSpillBytes {
@@ -290,6 +317,9 @@ func (s *Store) Get(idOrURI string) (*Blob, bool) {
 		return nil, false
 	}
 	blob := elem.Value.(*Blob)
+	if blob.Owner != s.owner {
+		return nil, false
+	}
 	if !blob.ExpiresAt.IsZero() && time.Now().After(blob.ExpiresAt) {
 		s.removeElementLocked(elem)
 		return nil, false
@@ -305,7 +335,7 @@ func (s *Store) Delete(idOrURI string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	elem, ok := s.items[id]
-	if !ok {
+	if !ok || elem.Value.(*Blob).Owner != s.owner {
 		return false
 	}
 	s.removeElementLocked(elem)
@@ -340,7 +370,7 @@ func (s *Store) Close() {
 	}
 }
 
-// List returns metadata snapshots (without raw Data) of all live blobs, newest first.
+// List returns metadata snapshots (without raw Data) of this view's live blobs, newest first.
 func (s *Store) List() []Blob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -349,6 +379,9 @@ func (s *Store) List() []Blob {
 	out := make([]Blob, 0, s.lru.Len())
 	for e := s.lru.Front(); e != nil; e = e.Next() {
 		b := e.Value.(*Blob)
+		if b.Owner != s.owner {
+			continue
+		}
 		out = append(out, Blob{
 			ID:         b.ID,
 			URI:        b.URI,
@@ -492,7 +525,7 @@ func StripRefPrefix(ref string) string {
 }
 
 func generateRefID() string {
-	var b [5]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("ref-%d", time.Now().UnixNano())
 	}

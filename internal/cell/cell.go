@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -101,6 +102,7 @@ type Cell struct {
 	server           *mcp.Server
 	reg              *registry.Registry
 	dataPlane        *dataplane.Store
+	sessionOwners    sessionOwners
 	metrics          *toolMetrics
 	policy           *toolPolicy
 	embedder         registry.Embedder
@@ -134,6 +136,9 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateExposure(); err != nil {
 		return nil, err
 	}
 
@@ -374,10 +379,9 @@ func (c *Cell) AnnouncePeer(ctx context.Context, boundAddr string) error {
 		Port:      port,
 		Endpoint:  c.cfg.Upstream.Endpoint,
 		Version:   c.cfg.Cell.Version,
-		AuthProof: mesh.ComputeAuthProof(c.cfg.Mesh.AuthToken, c.cfg.Cell.ID, c.cfg.Mesh.Cluster, port),
 	}
 
-	announcer := mesh.NewAnnouncer(ann, c.cfg.Mesh.MDNS.AnnounceInterval, tr, c.logger)
+	announcer := mesh.NewAnnouncer(ann, c.cfg.Mesh.AuthToken, c.cfg.Mesh.MDNS.AnnounceInterval, tr, c.logger)
 	if err := announcer.Start(ctx); err != nil {
 		return err
 	}
@@ -396,6 +400,10 @@ func (c *Cell) AnnouncePeer(ctx context.Context, boundAddr string) error {
 func (c *Cell) RegisterServer(srv config.ServerConfig, ttl time.Duration) error {
 	if c.pushProvider == nil {
 		return fmt.Errorf("push registration provider not initialized")
+	}
+	// Reject synchronously so API callers see the conflict instead of a silent no-op.
+	if org := c.getOrganelle(srv.Name); org != nil && org.source != c.pushProvider.Name() {
+		return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srv.Name, org.source)
 	}
 	return c.pushProvider.Register(srv, ttl)
 }
@@ -533,6 +541,17 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 		if existing.cfg.Equal(srvCfg) {
 			c.mu.Unlock()
 			return nil
+		}
+		// A source may only replace a same-named server it owns, or one from a less trusted source.
+		if existing.source != source && sourceTrustTier(source) <= sourceTrustTier(existing.source) {
+			owner := existing.source
+			c.mu.Unlock()
+			c.logger.Warn("rejected downstream server name conflict",
+				"server", srvCfg.Name,
+				"source", source,
+				"existing_source", owner,
+			)
+			return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srvCfg.Name, owner)
 		}
 		c.mu.Unlock()
 		existing.Stop()
@@ -678,6 +697,7 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 	if org := c.getOrganelle(serverName); org != nil {
 		tags = org.cfg.Tags
 	}
+	tools = c.filterValidTools(serverName, tools)
 	c.reg.ReplaceServerToolsWithTags(serverName, tags, tools)
 	c.reconcileExposedTools()
 
@@ -704,6 +724,28 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 	}
 }
 
+// validToolNameRe bounds downstream tool names to a conservative character set
+// (MCP tool-name guidance plus ':' and '/'), so names that are later embedded in
+// qualified names, logs and the dashboard cannot carry quotes, markup or whitespace.
+var validToolNameRe = regexp.MustCompile(`^[A-Za-z0-9_.:/-]{1,128}$`)
+
+// filterValidTools drops downstream tools whose names fall outside validToolNameRe.
+func (c *Cell) filterValidTools(serverName string, tools []*mcp.Tool) []*mcp.Tool {
+	out := tools[:0:0]
+	for _, t := range tools {
+		if t == nil || !validToolNameRe.MatchString(t.Name) {
+			name := ""
+			if t != nil {
+				name = t.Name
+			}
+			c.logger.Warn("ignoring downstream tool with invalid name", "server", serverName, "tool", fmt.Sprintf("%q", name))
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 func (c *Cell) onOrganelleDisconnect(serverName string) {
 	_, remResources, remPrompts := c.reg.RemoveServer(serverName)
 	c.reconcileExposedTools()
@@ -717,6 +759,7 @@ func (c *Cell) onOrganelleDisconnect(serverName string) {
 
 func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	start := time.Now()
+	ctx = c.withDataOwner(ctx, req)
 
 	entry, ok := c.reg.LookupTool(qualifiedName)
 	if !ok {
@@ -741,7 +784,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	}
 
 	// Zero-Copy Data Plane: dereference any `cell-ref://` handles directly before calling downstream.
-	resolvedArgs, err := c.resolveToolArgs(rawArgs, entry.Tool.InputSchema)
+	resolvedArgs, err := c.resolveToolArgs(ctx, rawArgs, entry.Tool.InputSchema)
 	if err != nil {
 		c.metrics.Record(qualifiedName, time.Since(start), err.Error())
 		return toolErrorResult(err), nil
@@ -765,7 +808,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 	}
 
 	// Zero-Copy Data Plane: spill bulky outputs (>= threshold) into compact Handle Cards.
-	return c.maybeSpillToolResult(qualifiedName, res), nil
+	return c.maybeSpillToolResult(ctx, qualifiedName, res), nil
 }
 
 func (c *Cell) routeResourceRead(ctx context.Context, qualifiedURI string, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -856,4 +899,20 @@ func normalizeEndpointURL(raw string) string {
 	s = strings.TrimRight(s, "/")
 	s = strings.ReplaceAll(s, "://localhost:", "://127.0.0.1:")
 	return s
+}
+
+// sourceTrustTier ranks discovery sources. A server name owned by one source can only be
+// taken over by a strictly more trusted source, so network-discovered or self-registered
+// servers can never replace servers defined in local configuration.
+func sourceTrustTier(source string) int {
+	switch source {
+	case "static", "filewatch", "manual":
+		return 3 // operator configuration
+	case "mcp-json", "plugindir":
+		return 2 // local files
+	case "docker", "portscan", "mdns":
+		return 1 // network discovery
+	default:
+		return 0 // remote self-registration (register-api) and unknown sources
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -90,7 +91,9 @@ type MeshConfig struct {
 	Cluster   string       `yaml:"cluster" json:"cluster"`
 	Role      MeshRole     `yaml:"role" json:"role"`
 	AuthToken string       `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
-	MaxHops   int          `yaml:"max_hops" json:"max_hops"`
+	// InsecureNoAuth allows mDNS discovery without auth_token, accepting any LAN announcement.
+	InsecureNoAuth bool `yaml:"insecure_no_auth,omitempty" json:"insecure_no_auth,omitempty"`
+	MaxHops        int  `yaml:"max_hops" json:"max_hops"`
 	MDNS      MDNSConfig   `yaml:"mdns" json:"mdns"`
 	Peers     []PeerConfig `yaml:"peers,omitempty" json:"peers,omitempty"`
 }
@@ -166,6 +169,20 @@ type UpstreamConfig struct {
 	Address   string        `yaml:"address" json:"address"`
 	Endpoint  string        `yaml:"endpoint" json:"endpoint"`
 	AuthToken string        `yaml:"auth_token" json:"auth_token"`
+
+	// AllowedHosts restricts accepted HTTP Host header names (port ignored) to block DNS rebinding.
+	// Empty means: loopback names only when bound to a loopback address, no restriction otherwise.
+	// A single "*" disables the check.
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
+	// AllowedOrigins lists extra browser origins (scheme://host[:port]) allowed besides same-origin.
+	// A single "*" disables the check.
+	AllowedOrigins []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`
+	// AllowUnauthenticatedControl re-enables POST /api/v1/tools/call and /api/v1/register
+	// when auth_token is empty. They are disabled by default without a token.
+	AllowUnauthenticatedControl bool `yaml:"allow_unauthenticated_control,omitempty" json:"allow_unauthenticated_control,omitempty"`
+	// InsecureNoAuth allows binding HTTP/SSE to a non-loopback address without auth_token.
+	// Startup is refused in that case unless this is true.
+	InsecureNoAuth bool `yaml:"insecure_no_auth,omitempty" json:"insecure_no_auth,omitempty"`
 }
 
 // HealthConfig controls homeostasis: health checks, circuit breaking, and self-healing restarts.
@@ -494,9 +511,11 @@ func (c *CellConfig) ApplyDefaults() {
 	}
 }
 
-// EnableAutoGateway configures a zero-config network auto-absorption MCP gateway:
-// dual Streamable HTTP + SSE upstream (safely bound to 127.0.0.1:8080 by default),
-// adaptive tool routing, Docker auto-probe, localhost + LAN subnet MCP scanning, and mDNS.
+// EnableAutoGateway configures a zero-config local auto-absorption MCP gateway:
+// dual Streamable HTTP + SSE upstream (bound to 127.0.0.1:8080 by default),
+// adaptive tool routing, Docker auto-probe and localhost MCP port scanning.
+// LAN subnet scanning (-auto-lan) and mDNS peering (-mdns) are separate opt-ins because
+// they absorb tools from other machines on the network.
 func (c *CellConfig) EnableAutoGateway() {
 	if c.Upstream.Transport == "" || c.Upstream.Transport == TransportStdio {
 		c.Upstream.Transport = TransportHTTP
@@ -513,12 +532,12 @@ func (c *CellConfig) EnableAutoGateway() {
 		c.Discovery.Docker.AutoProbe = &autoProbe
 	}
 	c.Discovery.PortScan.Enabled = true
-	c.Discovery.PortScan.AutoLAN = true
+	if c.Discovery.PortScan.Host == "" && len(c.Discovery.PortScan.Hosts) == 0 {
+		c.Discovery.PortScan.Host = "127.0.0.1"
+	}
 	if len(c.Discovery.PortScan.Ports) == 0 {
 		c.Discovery.PortScan.Ports = DefaultMCPScanPorts()
 	}
-	c.Mesh.Enabled = true
-	c.Mesh.MDNS.Enabled = true
 }
 
 // DefaultMCPScanPorts returns common local & LAN ports where HTTP/SSE MCP servers listen.
@@ -602,6 +621,38 @@ func (c *CellConfig) Validate() error {
 		seen[srv.Name] = struct{}{}
 	}
 	return nil
+}
+
+// ValidateExposure enforces safe network exposure defaults. It runs after CLI overrides
+// (so -auth-token and CELL_AUTH_TOKEN are taken into account):
+//   - HTTP/SSE on a non-loopback address requires upstream.auth_token
+//     (opt out with upstream.insecure_no_auth / -insecure-no-auth).
+//   - mDNS peer discovery requires mesh.auth_token
+//     (opt out with mesh.insecure_no_auth / -insecure-no-auth).
+func (c *CellConfig) ValidateExposure() error {
+	if c.Upstream.Transport != TransportStdio && c.Upstream.AuthToken == "" &&
+		!c.Upstream.InsecureNoAuth && !IsLoopbackAddress(c.Upstream.Address) {
+		return fmt.Errorf("refusing to serve %s on non-loopback address %q without upstream.auth_token: set auth_token (or -auth-token / CELL_AUTH_TOKEN), bind to 127.0.0.1, or pass -insecure-no-auth",
+			c.Upstream.Transport, c.Upstream.Address)
+	}
+	if c.Mesh.Enabled && c.Mesh.MDNS.Enabled && c.Mesh.AuthToken == "" && !c.Mesh.InsecureNoAuth {
+		return fmt.Errorf("mDNS peer discovery requires mesh.auth_token (or -mesh-token / -auth-token); pass -insecure-no-auth to accept unauthenticated LAN peers")
+	}
+	return nil
+}
+
+// IsLoopbackAddress reports whether a listen address (host:port) binds only to loopback.
+func IsLoopbackAddress(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ValidateServerConfig checks a single downstream server definition.
