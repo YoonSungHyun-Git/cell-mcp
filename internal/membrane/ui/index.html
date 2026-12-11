@@ -15,40 +15,91 @@
     <span>Streamable HTTP: <code id="epMCP"></code></span>
     <span>Legacy SSE: <code id="epSSE"></code></span>
     <span>Register API: <code>POST /api/v1/register</code></span>
-    <button id="btnAuth" style="padding:3px 8px;">Auth</button>
+    <span id="liveState" class="muted">Live · 3s</span>
+    <button id="btnAuth" class="small">Auth</button>
   </div>
 </header>
-<div id="authBar" style="display:none; padding:10px 24px; background:#141e36; border-bottom:1px solid var(--border); gap:8px; align-items:center; flex-wrap:wrap;">
+<div id="authBar" class="authbar hidden">
   <span class="muted">Bearer Token (required when auth_token is set):</span>
-  <input id="authInput" type="password" placeholder="Paste bearer token..." style="min-width:240px;" />
+  <input id="authInput" type="password" placeholder="Paste bearer token..." />
   <button id="btnSaveToken">Save</button>
   <button id="btnClearToken" class="danger">Clear</button>
   <span id="authMsg" class="muted"></span>
 </div>
 <main>
-  <section class="stats">
-    <div class="stat"><div class="label">Absorbed Servers</div><div class="val" id="stServers">-</div><div class="sub" id="stPeers">-</div></div>
-    <div class="stat"><div class="label">Merged Tools</div><div class="val" id="stTools">-</div><div class="sub" id="stExposed">-</div></div>
-    <div class="stat"><div class="label">Routing Mode</div><div class="val" id="stMode">-</div><div class="sub" id="stCluster">-</div></div>
-    <div class="stat"><div class="label">Zero-Copy Tokens Saved</div><div class="val" id="stTokensSaved" style="color:var(--ok)">0</div><div class="sub" id="stDataPlane">-</div></div>
-    <div class="stat"><div class="label">Resources / Prompts</div><div class="val" id="stRes">-</div><div class="sub" id="stUptime">-</div></div>
+  <section class="kpis">
+    <div class="kpi"><div class="label">Servers healthy</div><div class="val" id="kServers">-</div><div class="sub" id="kServersSub">-</div><svg class="spark" id="spServers" aria-label="Healthy servers, last hour"></svg></div>
+    <div class="kpi"><div class="label">Tools</div><div class="val" id="kTools">-</div><div class="sub" id="kToolsSub">-</div><div class="sub" id="kMode">-</div></div>
+    <div class="kpi"><div class="label">Calls / min</div><div class="val" id="kRate">-</div><div class="sub" id="kRateSub">-</div><svg class="spark" id="spCalls" aria-label="Calls per interval, last hour"></svg></div>
+    <div class="kpi"><div class="label">Error rate (5 min)</div><div class="val" id="kErr">-</div><div class="sub" id="kErrSub">-</div><svg class="spark" id="spErrors" aria-label="Errors per interval, last hour"></svg></div>
+    <div class="kpi"><div class="label">p95 latency</div><div class="val" id="kP95">-</div><div class="sub" id="kP95Sub">-</div><svg class="spark" id="spP95" aria-label="Interval p95 latency, last hour"></svg></div>
+    <div class="kpi"><div class="label">Tokens saved (est.)</div><div class="val" id="kTokens">-</div><div class="sub" id="kTokensSub">-</div><svg class="spark" id="spTokens" aria-label="Estimated tokens saved, last hour"></svg></div>
   </section>
 
   <section class="grid">
     <div class="card">
-      <h2>Absorbed MCP Servers <span class="muted">Auto-refresh 3s</span></h2>
-      <div class="row">
+      <h2>Server health <span class="muted" id="healthSummary"></span></h2>
+      <svg class="stack" id="stateBar" aria-label="Servers by state"></svg>
+      <div class="legend" id="stateLegend"></div>
+      <div class="tiles" id="serverTiles"></div>
+      <div class="row register">
         <input id="regName" placeholder="Server name (e.g. weather)" />
         <input id="regURL" placeholder="http://192.168.1.50:8081/mcp" />
         <select id="regTransport"><option value="http">http</option><option value="sse">sse</option></select>
         <button id="btnRegister">+ Absorb</button>
       </div>
-      <table>
-        <thead><tr><th>Server</th><th>Source</th><th>State</th><th>Tools</th><th>Breaker</th><th></th></tr></thead>
-        <tbody id="serversBody"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
-      </table>
     </div>
+    <div class="card">
+      <h2>Topology <span class="muted" id="meshSummary"></span></h2>
+      <svg class="chart" id="topology" aria-label="Gateway and absorbed servers"></svg>
+      <div class="legend">
+        <span class="lg"><svg viewBox="0 0 12 12" class="sw"><circle cx="6" cy="6" r="5" class="node-shape"/></svg>MCP server</span>
+        <span class="lg"><svg viewBox="0 0 12 12" class="sw"><rect x="2" y="2" width="8" height="8" transform="rotate(45 6 6)" class="node-shape"/></svg>Peer cell</span>
+        <span class="lg muted">Line width = calls · color = state</span>
+      </div>
+      <h3>Servers by discovery source</h3>
+      <svg class="chart" id="sourceBars" aria-label="Servers by discovery source"></svg>
+    </div>
+  </section>
 
+  <section class="card">
+    <h2>Traffic, last hour <span class="muted" id="trafficSummary"></span></h2>
+    <div class="grid2">
+      <div><h3>Calls per 10 s</h3><svg class="chart" id="tsCalls" aria-label="Calls per sample interval"></svg></div>
+      <div><h3>Errors per 10 s</h3><svg class="chart" id="tsErrors" aria-label="Errors per sample interval"></svg></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>Latency distribution
+        <select id="histTool" aria-label="Latency histogram scope"><option value="">All tools</option></select>
+      </h2>
+      <svg class="chart" id="latHist" aria-label="Latency histogram"></svg>
+      <div class="muted">Percentiles are estimated from fixed buckets.</div>
+    </div>
+    <div class="card">
+      <h2>Calls by server <span class="muted">errors in red</span></h2>
+      <svg class="chart" id="serverBars" aria-label="Calls per server"></svg>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Zero-copy data plane <span class="muted" id="dpSummary"></span></h2>
+    <div class="grid2">
+      <div>
+        <div class="gauge-row"><span>Memory</span><span class="muted" id="gMemText">-</span></div>
+        <svg class="gauge" id="gMem" aria-label="Memory quota usage"></svg>
+        <div class="gauge-row"><span>Disk spill</span><span class="muted" id="gDiskText">-</span></div>
+        <svg class="gauge" id="gDisk" aria-label="Disk quota usage"></svg>
+        <div class="muted gauge-note">Ticks mark 80% and 95% of quota.</div>
+        <dl class="facts" id="dpFacts"></dl>
+      </div>
+      <div><h3>Memory in use, last hour</h3><svg class="chart" id="tsMem" aria-label="Data plane memory usage"></svg></div>
+    </div>
+  </section>
+
+  <section class="grid wide-right">
     <div class="card">
       <h2>Unified Tool Catalog &amp; Live Tester</h2>
       <div class="row">
@@ -56,23 +107,28 @@
         <button id="btnSearch">Search</button>
       </div>
       <div class="tool-list" id="toolList"></div>
-      <div id="tester" style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px; display:none;">
+      <div id="tester" class="tester hidden">
         <div class="row">
-          <strong id="selTool" style="font-family:monospace; color:var(--accent);"></strong>
+          <strong id="selTool" class="mono accent"></strong>
           <button id="btnInvoke">Run Tool</button>
         </div>
-        <textarea id="toolArgs" rows="3" style="width:100%; font-family:monospace; font-size:12px;">{}</textarea>
+        <textarea id="toolArgs" rows="3">{}</textarea>
         <pre id="toolOut">Ready.</pre>
       </div>
     </div>
-  </section>
-
-  <section class="card" style="margin-top:16px;">
-    <h2>Tool Call Metrics &amp; Recent Errors <span id="stMetricsSummary" class="muted">0 calls · 0 errors</span></h2>
-    <table>
-      <thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Avg / Max Latency</th><th>Last Error</th></tr></thead>
-      <tbody id="metricsBody"><tr><td colspan="5" class="muted">No tool invocations recorded yet.</td></tr></tbody>
-    </table>
+    <div class="card">
+      <h2>Tool call metrics <span id="stMetricsSummary" class="muted">0 calls · 0 errors</span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th data-sort="tool">Tool</th><th data-sort="calls" class="num">Calls</th>
+            <th data-sort="err_rate">Error rate</th><th data-sort="p95_latency_ms" class="num">p95</th>
+            <th data-sort="max_latency_ms" class="num">Max</th><th>Last error</th>
+          </tr></thead>
+          <tbody id="metricsBody"></tbody>
+        </table>
+      </div>
+    </div>
   </section>
 </main>
 <script>
