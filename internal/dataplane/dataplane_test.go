@@ -21,7 +21,7 @@ func TestStoreProfileAndLRUEviction(t *testing.T) {
 	})
 
 	rows := `[{"id":1,"region":"KR","rev":500},{"id":2,"region":"US","rev":300},{"id":3,"region":"KR","rev":900}]`
-	b1 := store.Put("db__query", []byte(rows), "application/json")
+	b1 := put(t)(store.Put("db__query", []byte(rows), "application/json"))
 	if b1.Format != dataplane.FormatJSONArray {
 		t.Fatalf("format = %s, want json_array", b1.Format)
 	}
@@ -33,7 +33,7 @@ func TestStoreProfileAndLRUEviction(t *testing.T) {
 
 	// Push large blob that exceeds MaxMemoryBytes -> b1 should be evicted by LRU.
 	big := strings.Repeat("x", 480)
-	b2 := store.Put("fs__read", []byte(big), "text/plain")
+	b2 := put(t)(store.Put("fs__read", []byte(big), "text/plain"))
 	if _, ok := store.Get(b1.ID); ok {
 		t.Fatal("expected oldest blob b1 to be LRU-evicted")
 	}
@@ -46,7 +46,7 @@ func TestSchemaAwareResolveAndSelectors(t *testing.T) {
 	store := dataplane.NewStore(dataplane.StoreConfig{Enabled: true})
 
 	payload := `{"meta":{"total":3},"items":[{"name":"a","v":10},{"name":"b","v":20},{"name":"c","v":30}]}`
-	blob := store.Put("src__fetch", []byte(payload), "application/json")
+	blob := put(t)(store.Put("src__fetch", []byte(payload), "application/json"))
 
 	// Target schema expects `rows` as native JSON array and `summary_text` as string.
 	schema := map[string]any{
@@ -94,7 +94,7 @@ func TestInspectAndTransformZeroTokenOperators(t *testing.T) {
 		{"id":3,"region":"KR","rev":950},
 		{"id":4,"region":"KR","rev":450}
 	]`
-	blob := store.Put("warehouse__sales", []byte(rows), "application/json")
+	blob := put(t)(store.Put("warehouse__sales", []byte(rows), "application/json"))
 
 	// Transform: filter region == KR, sort rev DESC, project [id, rev], limit 2.
 	trRes, err := dataplane.Transform(store, dataplane.TransformRequest{
@@ -139,7 +139,7 @@ func TestInspectAndTransformZeroTokenOperators(t *testing.T) {
 
 func TestNestedSchemaAndCompositeResolve(t *testing.T) {
 	store := dataplane.NewStore(dataplane.StoreConfig{Enabled: true})
-	blob := store.Put("src__rows", []byte(`[{"id":1},{"id":2}]`), "application/json")
+	blob := put(t)(store.Put("src__rows", []byte(`[{"id":1},{"id":2}]`), "application/json"))
 
 	schema := map[string]any{
 		"type": "object",
@@ -188,7 +188,7 @@ func TestBinaryPutAndBase64Resolve(t *testing.T) {
 	store := dataplane.NewStore(dataplane.StoreConfig{Enabled: true})
 	rawBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0xff}
 
-	blob, prof := store.PutBinary("cam__snap", rawBytes, "image/png")
+	blob, prof := putProfile(t)(store.PutBinary("cam__snap", rawBytes, "image/png"))
 	if blob.Format != dataplane.FormatBinary || prof.Format != dataplane.FormatBinary {
 		t.Fatalf("expected binary format, got blob=%s prof=%s", blob.Format, prof.Format)
 	}
@@ -228,7 +228,7 @@ func TestDiskSpillReadDeleteAndClose(t *testing.T) {
 	})
 
 	payload := []byte(`[{"msg":"` + strings.Repeat("A", 300) + `"}]`)
-	blob1, _ := store.PutWithProfile("src__big1", payload, "application/json")
+	blob1, _ := putProfile(t)(store.PutWithProfile("src__big1", payload, "application/json"))
 	if !blob1.OnDisk || blob1.DiskPath == "" || len(blob1.Data) != 0 {
 		t.Fatalf("expected blob1 spilled to disk with empty RAM slice, got onDisk=%v path=%q ramLen=%d",
 			blob1.OnDisk, blob1.DiskPath, len(blob1.Data))
@@ -264,7 +264,7 @@ func TestDiskSpillReadDeleteAndClose(t *testing.T) {
 	}
 
 	// Close must clean up remaining disk blobs.
-	blob2, _ := store.PutWithProfile("src__big2", payload, "application/json")
+	blob2, _ := putProfile(t)(store.PutWithProfile("src__big2", payload, "application/json"))
 	path2 := blob2.DiskPath
 	store.Close()
 	if _, err := os.Stat(path2); !os.IsNotExist(err) {
@@ -286,8 +286,8 @@ func TestDiskQuotaEvictionAndBackgroundTTLReaper(t *testing.T) {
 	defer store.Close()
 
 	chunk := []byte(`{"pad":"` + strings.Repeat("Z", 180) + `"}`) // ~192 bytes (>100B disk spill)
-	b1, _ := store.PutWithProfile("src__d1", chunk, "application/json")
-	b2, _ := store.PutWithProfile("src__d2", chunk, "application/json")
+	b1, _ := putProfile(t)(store.PutWithProfile("src__d1", chunk, "application/json"))
+	b2, _ := putProfile(t)(store.PutWithProfile("src__d2", chunk, "application/json"))
 	// b1 + b2 (~384B) > MaxDiskBytes (350B) -> b1 must be LRU-evicted and its file deleted!
 	if _, ok := store.Get(b1.ID); ok {
 		t.Fatal("expected oldest disk blob b1 to be evicted by MaxDiskBytes quota")

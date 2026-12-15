@@ -66,6 +66,26 @@ type DataPlaneConfig struct {
 	MaxDiskMB      int           `yaml:"max_disk_mb,omitempty" json:"max_disk_mb,omitempty"`         // LRU disk spill budget in MiB (default 1024)
 	SpillDir       string        `yaml:"spill_dir,omitempty" json:"spill_dir,omitempty"`             // Optional directory for disk-spilled blobs
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
+	MaxResolveMB   int           `yaml:"max_resolve_mb,omitempty" json:"max_resolve_mb,omitempty"`   // Max MiB of handle data resolved into one tool call's arguments (default 64)
+	MaxPipeSteps   int           `yaml:"max_pipe_steps,omitempty" json:"max_pipe_steps,omitempty"`   // Max steps in one cell__ref_pipe call (default 16)
+}
+
+// validate checks the data plane limits against each other. Zero values mean "use the
+// default" and are skipped, since ApplyDefaults fills them in.
+func (d DataPlaneConfig) validate() error {
+	if d.DiskSpillMB > 0 && d.MaxDiskMB > 0 && d.DiskSpillMB > d.MaxDiskMB {
+		return fmt.Errorf("dataplane.disk_spill_mb (%d) must not exceed dataplane.max_disk_mb (%d): every disk-spilled payload would be rejected",
+			d.DiskSpillMB, d.MaxDiskMB)
+	}
+	if d.ThresholdBytes > 0 && d.DiskSpillMB > 0 && int64(d.ThresholdBytes) >= int64(d.DiskSpillMB)<<20 {
+		return fmt.Errorf("dataplane.threshold_bytes (%d) must be smaller than dataplane.disk_spill_mb (%d MiB)",
+			d.ThresholdBytes, d.DiskSpillMB)
+	}
+	if d.ThresholdBytes > 0 && d.MaxMemoryMB > 0 && int64(d.ThresholdBytes) > int64(d.MaxMemoryMB)<<20 {
+		return fmt.Errorf("dataplane.threshold_bytes (%d) must not exceed dataplane.max_memory_mb (%d MiB)",
+			d.ThresholdBytes, d.MaxMemoryMB)
+	}
+	return nil
 }
 
 // IsEnabled returns whether Zero-Copy Data Plane interception is active (defaults to true).
@@ -455,6 +475,12 @@ func (c *CellConfig) ApplyDefaults() {
 	if c.DataPlane.TTL <= 0 {
 		c.DataPlane.TTL = 30 * time.Minute
 	}
+	if c.DataPlane.MaxResolveMB <= 0 {
+		c.DataPlane.MaxResolveMB = 64
+	}
+	if c.DataPlane.MaxPipeSteps <= 0 {
+		c.DataPlane.MaxPipeSteps = 16
+	}
 	if c.Discovery.ScanInterval <= 0 {
 		c.Discovery.ScanInterval = 10 * time.Second
 	}
@@ -598,6 +624,9 @@ func (c *CellConfig) Validate() error {
 	case MeshRolePeer, MeshRoleHub, MeshRoleLeaf:
 	default:
 		return fmt.Errorf("unsupported mesh role %q (expected peer, hub, or leaf)", c.Mesh.Role)
+	}
+	if err := c.DataPlane.validate(); err != nil {
+		return err
 	}
 
 	seen := make(map[string]struct{}, len(c.Servers)+len(c.Mesh.Peers))

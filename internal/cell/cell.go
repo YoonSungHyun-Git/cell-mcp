@@ -183,14 +183,15 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 	}
 	c.reg = registry.New(registry.NewSemanticRouter(cfg.Routing.Mode, c.embedder))
 	c.dataPlane = dataplane.NewStore(dataplane.StoreConfig{
-		Enabled:        cfg.DataPlane.IsEnabled(),
-		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
-		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
-		DiskSpillBytes: cfg.DataPlane.DiskSpillMB << 20,
-		MaxDiskBytes:   int64(cfg.DataPlane.MaxDiskMB) << 20,
-		SpillDir:       cfg.DataPlane.SpillDir,
-		DefaultTTL:     cfg.DataPlane.TTL,
-		ReapInterval:   time.Minute,
+		Enabled:         cfg.DataPlane.IsEnabled(),
+		ThresholdBytes:  cfg.DataPlane.ThresholdBytes,
+		MaxMemoryBytes:  int64(cfg.DataPlane.MaxMemoryMB) << 20,
+		DiskSpillBytes:  cfg.DataPlane.DiskSpillMB << 20,
+		MaxDiskBytes:    int64(cfg.DataPlane.MaxDiskMB) << 20,
+		SpillDir:        cfg.DataPlane.SpillDir,
+		DefaultTTL:      cfg.DataPlane.TTL,
+		ReapInterval:    time.Minute,
+		MaxResolveBytes: int64(cfg.DataPlane.MaxResolveMB) << 20,
 	})
 	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
 
@@ -448,11 +449,18 @@ func (c *Cell) UnregisterServer(name string) error {
 }
 
 // RetryServer skips the remaining reconnect backoff of a server that is waiting to
-// reconnect. It returns ErrNotWaiting when the server is connected or connecting.
+// reconnect, or restarts a server that stopped after health.restart.max_retries.
+// It returns ErrNotWaiting when the server is connected or connecting.
 func (c *Cell) RetryServer(name string) error {
 	org := c.getOrganelle(name)
 	if org == nil {
 		return fmt.Errorf("server %q not found", name)
+	}
+	if org.Exhausted() {
+		// The supervisor gave up after max_retries: start a fresh organelle with the same
+		// config and source, which gets a full set of retries again.
+		c.logger.Info("restarting downstream server stopped after max retries", "server", name)
+		return c.attachServerWithSource(org.cfg, org.source)
 	}
 	if !org.RetryNow() {
 		return membrane.ErrNotWaiting
@@ -594,7 +602,8 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 	}
 	if existing, ok := c.organelles[srvCfg.Name]; ok {
 		// Skip restarting a healthy/active organelle if its effective config did not change.
-		if existing.cfg.Equal(srvCfg) {
+		// An organelle that gave up after max_retries is replaced, so rediscovery revives it.
+		if existing.cfg.Equal(srvCfg) && !existing.Exhausted() {
 			c.mu.Unlock()
 			return nil
 		}
