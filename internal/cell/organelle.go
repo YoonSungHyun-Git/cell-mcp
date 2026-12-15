@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -42,7 +43,10 @@ type OrganelleStatus struct {
 	LastSyncedAt  time.Time            `json:"last_synced_at,omitempty"`
 	NextRetryAt   *time.Time           `json:"next_retry_at,omitempty"`
 	LeaseEndsAt   *time.Time           `json:"lease_ends_at,omitempty"`
-	Breaker       health.BreakerStats  `json:"breaker"`
+	// Exhausted is true when the server stopped after health.restart.max_retries. It no
+	// longer reconnects on its own; POST /api/v1/servers/{name}/retry restarts it.
+	Exhausted bool                `json:"exhausted,omitempty"`
+	Breaker   health.BreakerStats `json:"breaker"`
 }
 
 // TransportFactory allows tests to inject custom transports (e.g. in-memory transports).
@@ -88,6 +92,10 @@ type Organelle struct {
 
 	cancel context.CancelFunc
 	done   chan struct{}
+
+	// exhausted is set when the supervisor gave up after health.restart.max_retries.
+	// Such an organelle no longer reconnects on its own; see Exhausted.
+	exhausted atomic.Bool
 }
 
 func newOrganelle(
@@ -165,6 +173,7 @@ func (o *Organelle) Status() OrganelleStatus {
 		LastError:     o.lastErr,
 		LastSyncedAt:  o.lastSyncedAt,
 		Breaker:       o.breaker.Stats(),
+		Exhausted:     o.exhausted.Load(),
 	}
 	if !o.nextRetryAt.IsZero() {
 		t := o.nextRetryAt
@@ -299,7 +308,8 @@ func (o *Organelle) supervise(ctx context.Context) {
 
 			if o.healthCfg.Restart.MaxRetries > 0 && attempt+1 >= o.healthCfg.Restart.MaxRetries {
 				o.logger.Error("downstream server exhausted max retries; stopping organelle", "max_retries", o.healthCfg.Restart.MaxRetries)
-				o.emit(EventKindRestart, fmt.Sprintf("stopped after %d failed attempts; it will not reconnect on its own", attempt+1))
+				o.emit(EventKindRestart, fmt.Sprintf("stopped after %d failed attempts; it restarts when rediscovered or retried", attempt+1))
+				o.exhausted.Store(true)
 				return
 			}
 
@@ -353,7 +363,8 @@ func (o *Organelle) supervise(ctx context.Context) {
 
 		if o.healthCfg.Restart.MaxRetries > 0 && attempt+1 >= o.healthCfg.Restart.MaxRetries {
 			o.logger.Error("downstream server exhausted max retries after disconnect", "max_retries", o.healthCfg.Restart.MaxRetries)
-			o.emit(EventKindRestart, "stopped after too many reconnects; it will not reconnect on its own")
+			o.emit(EventKindRestart, "stopped after too many reconnects; it restarts when rediscovered or retried")
+			o.exhausted.Store(true)
 			return
 		}
 
@@ -669,6 +680,10 @@ func (o *Organelle) waitRetry(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+
+// Exhausted reports whether the supervisor stopped for good after using up
+// health.restart.max_retries. An exhausted organelle must be replaced to reconnect.
+func (o *Organelle) Exhausted() bool { return o.exhausted.Load() }
 
 // RetryNow asks the supervisor to skip the rest of its current backoff and reconnect.
 // It reports whether the organelle was waiting to reconnect.
