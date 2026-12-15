@@ -142,12 +142,12 @@ func main() {
 		raw, _ := json.Marshal(in.Rows)
 		sum := sha256.Sum256(raw)
 		out, _ := json.MarshalIndent(map[string]any{
-			"received_by":      *name,
-			"row_count":        len(in.Rows),
-			"raw_bytes":        len(raw),
-			"total_revenue":    totalRev,
+			"received_by":       *name,
+			"row_count":         len(in.Rows),
+			"raw_bytes":         len(raw),
+			"total_revenue":     totalRev,
 			"revenue_by_region": byRegion,
-			"sha256_prefix":    hex.EncodeToString(sum[:])[:12],
+			"sha256_prefix":     hex.EncodeToString(sum[:])[:12],
 		}, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(out)}},
