@@ -30,6 +30,8 @@ jobs:
   release:
     name: Build & Publish Release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     if: "!contains(github.event.head_commit.message, '[skip release]') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
       - name: Checkout
@@ -40,7 +42,10 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Build with the latest patched Go release, not the go.mod minimum (1.25.0),
+          # so shipped binaries carry standard library security fixes.
+          go-version: stable
+          check-latest: true
           cache: true
 
       - name: Run verification tests
@@ -65,22 +70,15 @@ jobs:
             VERSION="$REF_NAME"
             CREATE_TAG="false"
             PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | grep -Fxv "$VERSION" | head -n 1 || true)"
+          elif [ -z "$PREV_TAG" ]; then
+            # No release tag yet (new repository or fork): start at v0.1.0 instead of
+            # guessing a version. Run workflow_dispatch with an explicit version to pick another.
+            VERSION="v0.1.0"
           else
             LATEST_TAG="$PREV_TAG"
-            if [ -z "$LATEST_TAG" ]; then
-              MAJOR=1
-              MINOR=2
-              PATCH=0
-            else
-              CLEAN="${LATEST_TAG#v}"
-              IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN%%-*}"
-            fi
-
-            if [ -n "$LATEST_TAG" ]; then
-              COMMIT_LOG="$(git log "${LATEST_TAG}..HEAD" --pretty=%B)"
-            else
-              COMMIT_LOG="$(git log -1 --pretty=%B)"
-            fi
+            CLEAN="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${CLEAN%%-*}"
+            COMMIT_LOG="$(git log "${LATEST_TAG}..HEAD" --pretty=%B)"
 
             if echo "$COMMIT_LOG" | grep -Eqi '(BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:)'; then
               MAJOR=$((MAJOR + 1))
@@ -241,3 +239,50 @@ jobs:
           gh release create "$VERSION" dist/cell-mcp_* dist/checksums.txt \
             --title "cell-mcp ${VERSION}" \
             --notes-file dist/release-notes.md
+
+  docker:
+    name: Publish Docker Image
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.version }}
+
+      - name: Resolve image name
+        id: img
+        env:
+          REPO: ${{ github.repository }}
+        run: echo "name=ghcr.io/${REPO,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ needs.release.outputs.version }}
+          tags: |
+            ${{ steps.img.outputs.name }}:${{ needs.release.outputs.version }}
+            ${{ steps.img.outputs.name }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
