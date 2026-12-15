@@ -73,7 +73,8 @@ type Stats struct {
 	TotalBytesSpilled      uint64 `json:"total_bytes_spilled"`
 	TotalBytesResolved     uint64 `json:"total_bytes_resolved"`
 	TotalZeroCopyTransfers uint64 `json:"total_zero_copy_transfers"`
-	EstimatedTokensSaved   uint64 `json:"estimated_tokens_saved"`
+	// EstimatedTokensSaved is an estimate (bytes/4), not a tokenizer count. See RecordSpillSavings.
+	EstimatedTokensSaved uint64 `json:"estimated_tokens_saved"`
 }
 
 // StoreConfig configures memory limits, disk spill threshold/quota, and retention for the Data Plane store.
@@ -400,7 +401,17 @@ func (s *Store) List() []Blob {
 	return out
 }
 
-// RecordSpillSavings records the LLM token reduction achieved when spilling rawBytes into cardBytes.
+// Token savings are estimates at 4 bytes per token and are counted at two points that do
+// not overlap:
+//   - RecordSpillSavings: input tokens the model did not read, because a result of rawBytes
+//     reached it as a handle card of cardBytes.
+//   - RecordZeroCopyTransfer: output tokens the model did not write, because a handle was
+//     resolved into another tool's arguments instead of the model repeating the data.
+//
+// One payload is therefore counted once when it spills and again each time it is resolved.
+
+// RecordSpillSavings records the estimated input tokens saved when rawBytes are replaced by
+// a handle card of cardBytes.
 func (s *Store) RecordSpillSavings(rawBytes, cardBytes int) {
 	if rawBytes > cardBytes {
 		savedBytes := rawBytes - cardBytes
@@ -408,7 +419,8 @@ func (s *Store) RecordSpillSavings(rawBytes, cardBytes int) {
 	}
 }
 
-// RecordZeroCopyTransfer records a direct handle-to-tool transfer (avoiding LLM output token generation).
+// RecordZeroCopyTransfer records a direct handle-to-tool transfer and the estimated output
+// tokens the model did not have to generate to pass resolvedBytes along.
 func (s *Store) RecordZeroCopyTransfer(resolvedBytes int) {
 	s.totalTransfers.Add(1)
 	if resolvedBytes > 0 {
