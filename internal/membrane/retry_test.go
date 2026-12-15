@@ -2,10 +2,12 @@ package membrane
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -72,5 +74,35 @@ func TestRetryServerEndpoint(t *testing.T) {
 	// Without a token the control API stays disabled unless explicitly allowed.
 	if code := send(build(""), http.MethodPost, "/api/v1/servers/alpha/retry", "", "application/json"); code != http.StatusForbidden {
 		t.Errorf("tokenless retry: status %d, want 403", code)
+	}
+}
+
+func TestRegisterEndpointsReturn503WhenBusy(t *testing.T) {
+	h, err := BuildUpstreamHTTPHandler(UpstreamOptions{
+		Config: config.UpstreamConfig{Transport: config.TransportHTTP, Endpoint: "/mcp", Address: "127.0.0.1:8080", AuthToken: "secret"},
+		CellID: "cell-self",
+		Server: mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0"}, nil),
+		RegisterFunc: func(config.ServerConfig, time.Duration) error {
+			return fmt.Errorf("%w: queue full", ErrUnavailable)
+		},
+		UnregisterFunc: func(string) error {
+			return fmt.Errorf("%w: queue full", ErrUnavailable)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/register", `{"name":"x","url":"http://127.0.0.1:9/mcp"}`},
+		{http.MethodDelete, "/api/v1/register/x", ""},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:8080"+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Errorf("%s %s: status %d, Retry-After %q; want 503 with Retry-After", tc.method, tc.path, rec.Code, rec.Header().Get("Retry-After"))
+		}
 	}
 }
