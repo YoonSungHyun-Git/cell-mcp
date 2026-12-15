@@ -18,7 +18,7 @@ MCP 서버를 여러 개 쓰다 보면 보통 세 가지 문제가 생깁니다.
 2. **컨텍스트 포화**: 도구가 수십 개만 넘어가도 스키마만으로 토큰을 크게 잡아먹고, DB 조회나 로그처럼 수백 KB짜리 출력이 나오면 LLM이 그걸 읽고 다음 도구로 넘기는 과정에서 토큰 비용과 환각이 급증합니다.
 3. **장애 전파**: 하위 `stdio` 프로세스 하나가 죽거나 응답이 멈추면 클라이언트 세션 전체가 꼬입니다.
 
-`cell-mcp`는 DB나 외부 런타임 없는 단일 Go 바이너리(~15MB)로 이 세 가지를 게이트웨이 단에서 처리합니다.
+`cell-mcp`는 DB나 외부 런타임 없는 단일 Go 바이너리(약 10~11MB)로 이 세 가지를 게이트웨이 단에서 처리합니다.
 
 ![토큰 절감: 클라이언트에 보내는 도구 목록이 24.9KB에서 4.8KB로(−81%), 3,000행 도구 결과가 530KB에서 1.5KB 핸들 카드로(−99.7%) 줄어듭니다](docs/images/token-savings.ko.svg)
 
@@ -119,12 +119,20 @@ go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 
 ### Docker 실행
 
+v1.5.0 다음 릴리스부터는 릴리스할 때마다 멀티 아키텍처 이미지(linux/amd64, linux/arm64)를 GitHub Container Registry에 올립니다.
+
+```bash
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
+```
+
+직접 빌드하려면:
+
 ```bash
 docker build -t cell-mcp .
 docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 ```
 
-컨테이너는 `0.0.0.0:8080`에서 수신하므로 `CELL_AUTH_TOKEN` 없이는 기동하지 않습니다. 클라이언트는 `Authorization: Bearer change-me`를 보냅니다.
+컨테이너는 `0.0.0.0:8080`에서 수신하므로 `CELL_AUTH_TOKEN` 없이는 기동하지 않습니다. 클라이언트는 `Authorization: Bearer change-me`를 보냅니다. 이미지에는 `cell-mcp -healthcheck`로 `/healthz`를 확인하는 `HEALTHCHECK`가 있어서, 서비스가 올라오면 `docker ps`에 `healthy`로 표시됩니다.
 
 ### 무설정 자동 흡수 게이트웨이로 실행
 

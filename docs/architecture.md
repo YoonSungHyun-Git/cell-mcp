@@ -17,7 +17,7 @@ flowchart TD
         M["Cell Membrane<br/>Bearer Auth · X-Cell-Hops Loop Guard · /api/v1/register · Web Dashboard (/)"]
         M --> R["Semantic Router<br/>BM25 + 3-gram<br/>direct / auto(50+) / meta / semantic"]
         M --> DP["Zero-Copy Data Plane<br/>cell-ref:// · LRU+TTL · SHA-256<br/>inspect / transform / pipe"]
-        M --> D["Auto-Discovery (6 Providers)<br/>Local(3s)+LAN(/24) · Docker(Auto-Probe/WSL)<br/>mDNS(HMAC) · File/Plugin · mcp.json · Push API"]
+        M --> D["Auto-Discovery (8 Providers)<br/>Local(3s)+LAN(/24) · Docker(Auto-Probe/WSL)<br/>mDNS(HMAC) · File/Plugin · mcp.json · Push API"]
         R --> O["Organelle Supervisors<br/>Per-server Goroutine · Circuit Breaker · Ping · Backoff Restart"]
         DP --> O
         D --> O
@@ -61,6 +61,13 @@ Measured on a live 3,000-row run (`generate_dataset` -> `hash_payload` -> `summa
 - Payload seen by LLM: `476,008 B` -> `~900 B` (~99.8% reduction)
 - Zero-copy bytes transferred directly between tools: `1.07 MB` (4 hops), estimated `416,277` tokens saved
 - Payload integrity: bit-for-bit `SHA-256` match
+
+**How "tokens saved" is counted.** Byte figures are measured. Token figures (`estimated_tokens_saved` in `/status` and the dashboard) are estimates at 4 bytes per token, counted at two points that do not overlap:
+
+- **When a result spills**: the raw result size minus the handle card size. These are input tokens the model did not have to read.
+- **When a handle is resolved into another tool's arguments**: the resolved size. These are output tokens the model did not have to write to pass the data on.
+
+One payload can therefore count once when it is spilled and again each time it is passed to a tool. Real token counts depend on the client's tokenizer and the content.
 
 ## Project Layout
 

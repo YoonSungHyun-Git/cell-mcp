@@ -17,7 +17,7 @@ flowchart TD
         M["Cell Membrane<br/>Bearer Auth · X-Cell-Hops Loop Guard · /api/v1/register · Web Dashboard (/)"]
         M --> R["Semantic Router<br/>BM25 + 3-gram<br/>direct / auto(50+) / meta / semantic"]
         M --> DP["Zero-Copy Data Plane<br/>cell-ref:// · LRU+TTL · SHA-256<br/>inspect / transform / pipe"]
-        M --> D["Auto-Discovery (6 Providers)<br/>Local(3s)+LAN(/24) · Docker(Auto-Probe/WSL)<br/>mDNS(HMAC) · File/Plugin · mcp.json · Push API"]
+        M --> D["Auto-Discovery (8 Providers)<br/>Local(3s)+LAN(/24) · Docker(Auto-Probe/WSL)<br/>mDNS(HMAC) · File/Plugin · mcp.json · Push API"]
         R --> O["Organelle Supervisors<br/>Per-server Goroutine · Circuit Breaker · Ping · Backoff Restart"]
         DP --> O
         D --> O
@@ -61,6 +61,13 @@ sequenceDiagram
 - LLM 수신 크기: `476,008 B` → `~900 B` (약 99.8% 감소)
 - Zero-Copy 직결 전송: `1.07 MB` (4회), 절감 추정 토큰: `416,277 tokens`
 - 원본 대조: `SHA-256` 비트 단위 100% 일치
+
+**"절감 토큰"을 세는 방식.** 바이트 수치는 실측값입니다. 토큰 수치(`/status`의 `estimated_tokens_saved`와 대시보드)는 4바이트를 1토큰으로 잡은 추정치이고, 서로 겹치지 않는 두 시점에서 셉니다.
+
+- **결과를 스필할 때**: 원본 크기에서 핸들 카드 크기를 뺀 값. 모델이 읽지 않아도 된 입력 토큰입니다.
+- **핸들을 다른 도구의 인자로 해석할 때**: 해석된 크기. 데이터를 넘기려고 모델이 직접 써야 했을 출력 토큰입니다.
+
+그래서 같은 데이터가 스필할 때 한 번, 도구에 넘길 때마다 한 번씩 더 집계될 수 있습니다. 실제 토큰 수는 클라이언트 토크나이저와 내용에 따라 달라집니다.
 
 ## 디렉토리 구조
 

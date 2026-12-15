@@ -24,7 +24,10 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Build with the latest patched Go release, not the go.mod minimum (1.25.0),
+          # so shipped binaries carry standard library security fixes.
+          go-version: stable
+          check-latest: true
           cache: true
 
       - name: Vet
@@ -43,7 +46,10 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Build with the latest patched Go release, not the go.mod minimum (1.25.0),
+          # so shipped binaries carry standard library security fixes.
+          go-version: stable
+          check-latest: true
           cache: true
 
       - name: Verify cross-platform builds
@@ -58,3 +64,74 @@ jobs:
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags "-s -w" -o "/tmp/cell-mcp-${GOOS}-${GOARCH}${EXT}" ./cmd/cell-mcp
           done
+
+  lint:
+    name: Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: Check formatting
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "These files need gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  vulncheck:
+    name: Vulnerability Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --build-arg VERSION=ci -t cell-mcp:ci .
+
+      - name: Smoke test version and healthcheck
+        run: |
+          set -euo pipefail
+          docker run --rm cell-mcp:ci -version
+          docker run -d --name cell -e CELL_AUTH_TOKEN=ci-only-token cell-mcp:ci
+          for i in $(seq 1 30); do
+            STATUS="$(docker inspect -f '{{.State.Health.Status}}' cell)"
+            echo "health: $STATUS"
+            if [ "$STATUS" = "healthy" ]; then
+              docker rm -f cell
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs cell
+          docker rm -f cell
+          exit 1
