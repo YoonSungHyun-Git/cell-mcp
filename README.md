@@ -18,7 +18,7 @@ Running more than a handful of MCP servers usually hits three issues:
 2. **Context bloat and transcription errors**: Exposing dozens of tool schemas eats context, and passing a few hundred KB of JSON/logs from tool A to tool B forces the LLM to ingest and re-emit all of it.
 3. **Fragile sessions**: A single hung or crashed `stdio` MCP subprocess can break the client session.
 
-`cell-mcp` handles these at the gateway layer in a ~15MB static binary with no external database or runtime dependencies.
+`cell-mcp` handles these at the gateway layer in a single static binary (about 10–11 MB) with no external database or runtime dependencies.
 
 ![Token savings: the tool list sent to clients shrinks from 24.9 KB to 4.8 KB (−81%), and a 3,000-row tool result shrinks from 530 KB to a 1.5 KB handle card (−99.7%)](docs/images/token-savings.svg)
 
@@ -119,12 +119,20 @@ go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 
 ### Docker
 
+Each release publishes a multi-arch image (linux/amd64, linux/arm64) to GitHub Container Registry, starting with the first release after v1.5.0:
+
+```bash
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
+```
+
+To build it yourself instead:
+
 ```bash
 docker build -t cell-mcp .
 docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 ```
 
-The container listens on `0.0.0.0:8080`, so it refuses to start without `CELL_AUTH_TOKEN`. Clients then send `Authorization: Bearer change-me`.
+The container listens on `0.0.0.0:8080`, so it refuses to start without `CELL_AUTH_TOKEN`. Clients then send `Authorization: Bearer change-me`. The image has a `HEALTHCHECK` that runs `cell-mcp -healthcheck` against `/healthz`, so `docker ps` shows the container as `healthy` once it is serving.
 
 ### Zero-Config Auto-Absorption Gateway
 

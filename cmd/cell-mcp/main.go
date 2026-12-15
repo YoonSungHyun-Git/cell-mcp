@@ -59,11 +59,19 @@ func main() {
 		allowOpenCtl   = flag.Bool("allow-unauthenticated-control", false, "Allow /api/v1/tools/call and /api/v1/register without auth_token (unsafe; disabled by default)")
 		syncWait       = flag.Duration("sync-wait", 3*time.Second, "Initial wait window for downstream organelles to sync before serving")
 		showVer        = flag.Bool("version", false, "Print version and exit")
+		healthcheck    = flag.Bool("healthcheck", false, "Probe /healthz of a running gateway at -addr (default 127.0.0.1:8080) and exit 0 if healthy; for container HEALTHCHECK")
 	)
 	flag.Parse()
 
 	if *showVer {
 		fmt.Printf("cell-mcp %s\n", binaryVersion())
+		return
+	}
+	if *healthcheck {
+		if err := runHealthcheck(*addr, 3*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "cell-mcp: unhealthy: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
