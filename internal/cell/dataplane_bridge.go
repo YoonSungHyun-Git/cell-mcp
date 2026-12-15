@@ -142,7 +142,10 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 				continue
 			}
 			raw := []byte(cItem.Text)
-			blob, prof := store.PutWithProfile(qualifiedToolName, raw, "")
+			blob, prof, err := store.PutWithProfile(qualifiedToolName, raw, "")
+			if err != nil {
+				return spillRefusedResult(qualifiedToolName, err)
+			}
 			card := dataplane.BuildHandleCard(blob, prof)
 			c.dataPlane.RecordSpillSavings(len(raw), len(card))
 
@@ -154,7 +157,10 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 				newContents = append(newContents, content)
 				continue
 			}
-			blob, prof := store.PutBinary(qualifiedToolName, cItem.Data, cItem.MIMEType)
+			blob, prof, err := store.PutBinary(qualifiedToolName, cItem.Data, cItem.MIMEType)
+			if err != nil {
+				return spillRefusedResult(qualifiedToolName, err)
+			}
 			card := dataplane.BuildHandleCard(blob, prof)
 			// Base64 overhead on wire is ~4/3 of raw binary length.
 			c.dataPlane.RecordSpillSavings((len(cItem.Data)*4)/3, len(card))
@@ -177,6 +183,13 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 		// Omit bulky StructuredContent when spilled so the LLM receives only the compact Handle Card.
 		IsError: res.IsError,
 	}
+}
+
+// spillRefusedResult replaces a result the data plane cannot hold. Passing it through
+// unchanged would put the whole oversized payload into the client's context.
+func spillRefusedResult(qualifiedToolName string, err error) *mcp.CallToolResult {
+	return toolErrorResult(fmt.Errorf("the result of %s was not returned: %w. Ask the tool for less data (filter, page or select fields), or raise dataplane.max_memory_mb / dataplane.max_disk_mb",
+		qualifiedToolName, err))
 }
 
 // registerDataPlaneTools exposes built-in Zero-Copy IPC operators so the LLM can inspect,
@@ -251,7 +264,10 @@ func (c *Cell) registerDataPlaneTools() {
 			if err != nil {
 				return toolErrorResult(err), nil
 			}
-			newBlob, prof := c.store(ctx).PutWithProfile("cell__ref_transform", trRes.Data, "application/json")
+			newBlob, prof, err := c.store(ctx).PutWithProfile("cell__ref_transform", trRes.Data, "application/json")
+			if err != nil {
+				return toolErrorResult(fmt.Errorf("storing cell__ref_transform output: %w", err)), nil
+			}
 			payload := map[string]any{
 				"ref":          newBlob.URI,
 				"input_count":  trRes.InputCount,
@@ -332,6 +348,10 @@ func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	if len(in.Steps) == 0 {
 		return toolErrorResult(fmt.Errorf("cell__ref_pipe requires at least one step")), nil
 	}
+	if maxSteps := c.cfg.DataPlane.MaxPipeSteps; maxSteps > 0 && len(in.Steps) > maxSteps {
+		return toolErrorResult(fmt.Errorf("cell__ref_pipe accepts at most %d steps (dataplane.max_pipe_steps), got %d",
+			maxSteps, len(in.Steps))), nil
+	}
 
 	stepRefs := make([]string, 0, len(in.Steps))
 	var lastRes *mcp.CallToolResult
@@ -357,7 +377,10 @@ func (c *Cell) handleRefPipe(ctx context.Context, req *mcp.CallToolRequest) (*mc
 		lastRes = rawRes
 		// Capture step's primary output (text or binary image) into the Data Plane for subsequent steps.
 		if idx < len(in.Steps)-1 {
-			blob := c.storePipeStepOutput(ctx, step.Tool, rawRes)
+			blob, err := c.storePipeStepOutput(ctx, step.Tool, rawRes)
+			if err != nil {
+				return toolErrorResult(fmt.Errorf("step[%d] (%s): storing output for the next step: %w", idx, step.Tool, err)), nil
+			}
 			stepRefs = append(stepRefs, blob.URI)
 		}
 	}
@@ -473,13 +496,13 @@ func walkPipePlaceholders(node any, stepRefs []string) any {
 	}
 }
 
-func (c *Cell) storePipeStepOutput(ctx context.Context, tool string, res *mcp.CallToolResult) *dataplane.Blob {
+func (c *Cell) storePipeStepOutput(ctx context.Context, tool string, res *mcp.CallToolResult) (*dataplane.Blob, error) {
 	store := c.store(ctx)
 	if res != nil {
 		for _, content := range res.Content {
 			if img, ok := content.(*mcp.ImageContent); ok && len(img.Data) > 0 {
-				blob, _ := store.PutBinary(tool, img.Data, img.MIMEType)
-				return blob
+				blob, _, err := store.PutBinary(tool, img.Data, img.MIMEType)
+				return blob, err
 			}
 		}
 	}

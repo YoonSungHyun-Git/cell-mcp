@@ -60,11 +60,13 @@ policy:
 dataplane:
   enabled: true
   threshold_bytes: 4096 # Tool outputs >= 4KB spill to cell-ref:// handles with schema+sample
-  max_memory_mb: 256    # LRU memory cap for in-RAM zero-copy blobs
-  disk_spill_mb: 10     # Single blobs >= 10MB spill to temp files instead of RAM
-  max_disk_mb: 1024     # LRU disk quota for spilled temp files (default 1GiB)
+  max_memory_mb: 256    # LRU memory cap for in-RAM zero-copy blobs; a single larger result is refused
+  disk_spill_mb: 10     # Single blobs >= 10MB spill to temp files instead of RAM (must be <= max_disk_mb)
+  max_disk_mb: 1024     # LRU disk quota for spilled temp files (default 1GiB); a single larger result is refused
   spill_dir: ""         # Optional custom directory for disk-spilled blobs (default: OS temp dir)
   ttl: 30m              # Automatic expiration TTL for unused handles
+  max_resolve_mb: 64    # Max handle data resolved into one tool call's arguments (repeated handles count each time)
+  max_pipe_steps: 16    # Max steps in one cell__ref_pipe call
 
 # Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)
 discovery:

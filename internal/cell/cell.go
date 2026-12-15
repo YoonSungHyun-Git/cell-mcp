@@ -183,14 +183,15 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 	}
 	c.reg = registry.New(registry.NewSemanticRouter(cfg.Routing.Mode, c.embedder))
 	c.dataPlane = dataplane.NewStore(dataplane.StoreConfig{
-		Enabled:        cfg.DataPlane.IsEnabled(),
-		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
-		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
-		DiskSpillBytes: cfg.DataPlane.DiskSpillMB << 20,
-		MaxDiskBytes:   int64(cfg.DataPlane.MaxDiskMB) << 20,
-		SpillDir:       cfg.DataPlane.SpillDir,
-		DefaultTTL:     cfg.DataPlane.TTL,
-		ReapInterval:   time.Minute,
+		Enabled:         cfg.DataPlane.IsEnabled(),
+		ThresholdBytes:  cfg.DataPlane.ThresholdBytes,
+		MaxMemoryBytes:  int64(cfg.DataPlane.MaxMemoryMB) << 20,
+		DiskSpillBytes:  cfg.DataPlane.DiskSpillMB << 20,
+		MaxDiskBytes:    int64(cfg.DataPlane.MaxDiskMB) << 20,
+		SpillDir:        cfg.DataPlane.SpillDir,
+		DefaultTTL:      cfg.DataPlane.TTL,
+		ReapInterval:    time.Minute,
+		MaxResolveBytes: int64(cfg.DataPlane.MaxResolveMB) << 20,
 	})
 	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
 

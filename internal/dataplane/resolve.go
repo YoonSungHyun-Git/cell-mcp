@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,7 +34,8 @@ func ResolveArguments(store *Store, rawArgs json.RawMessage, targetInputSchema a
 
 	schemaRoot := parseSchemaNode(targetInputSchema)
 	resolvedBytes := 0
-	resolvedRoot, err := resolveNode(store, root, schemaRoot, &resolvedBytes)
+	budget := &resolveBudget{limit: store.MaxResolveBytes(), used: &resolvedBytes}
+	resolvedRoot, err := resolveNode(store, root, schemaRoot, budget)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -47,7 +50,30 @@ func ResolveArguments(store *Store, rawArgs json.RawMessage, targetInputSchema a
 	return out, resolvedBytes, nil
 }
 
-func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *int) (any, error) {
+// ErrResolveLimit is returned when the handles in one set of tool arguments resolve to more
+// bytes than Store.MaxResolveBytes allows.
+var ErrResolveLimit = errors.New("resolved cell-ref data exceeds the per-call limit")
+
+// resolveBudget tracks bytes materialized by one ResolveArguments call against its limit.
+type resolveBudget struct {
+	limit int64
+	used  *int
+}
+
+// remaining returns how many more bytes may be resolved.
+func (b *resolveBudget) remaining() int64 { return b.limit - int64(*b.used) }
+
+// take charges n resolved bytes, failing once the total passes the limit.
+func (b *resolveBudget) take(refURI string, n int) error {
+	if int64(*b.used)+int64(n) > b.limit {
+		return fmt.Errorf("%w: resolving %q would bring this call to %d bytes (max_resolve %d bytes)",
+			ErrResolveLimit, refURI, int64(*b.used)+int64(n), b.limit)
+	}
+	*b.used += n
+	return nil
+}
+
+func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *resolveBudget) (any, error) {
 	switch v := node.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(v))
@@ -76,11 +102,13 @@ func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *i
 	case string:
 		// Case 1: Exact handle reference ("cell-ref://<id>[#selector]")
 		if strings.HasPrefix(v, RefPrefix) && !strings.ContainsAny(v, " \t\n\r") {
-			data, format, err := resolveHandleWithFormat(store, v)
+			data, format, err := resolveHandleWithFormat(store, v, resolvedBytes.remaining())
 			if err != nil {
 				return nil, err
 			}
-			*resolvedBytes += len(data)
+			if err := resolvedBytes.take(v, len(data)); err != nil {
+				return nil, err
+			}
 			if format == FormatBinary {
 				return base64.StdEncoding.EncodeToString(data), nil
 			}
@@ -99,12 +127,15 @@ func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *i
 				if len(sub) < 2 {
 					return match
 				}
-				data, format, err := resolveHandleWithFormat(store, sub[1])
+				data, format, err := resolveHandleWithFormat(store, sub[1], resolvedBytes.remaining())
 				if err != nil {
 					resolveErr = err
 					return match
 				}
-				*resolvedBytes += len(data)
+				if err := resolvedBytes.take(sub[1], len(data)); err != nil {
+					resolveErr = err
+					return match
+				}
 				if format == FormatBinary {
 					return base64.StdEncoding.EncodeToString(data)
 				}
@@ -125,15 +156,22 @@ func resolveNode(store *Store, node any, schema map[string]any, resolvedBytes *i
 // ResolveHandleBytes fetches the payload for `cell-ref://<id>[#selector]` and applies
 // any optional fragment selector (`#$.path[0:10]`, `#lines:1-50`).
 func ResolveHandleBytes(store *Store, refURI string) ([]byte, error) {
-	data, _, err := resolveHandleWithFormat(store, refURI)
+	// Inspect and transform read one stored blob, which the store already bounds.
+	data, _, err := resolveHandleWithFormat(store, refURI, math.MaxInt64)
 	return data, err
 }
 
-func resolveHandleWithFormat(store *Store, refURI string) ([]byte, Format, error) {
+// resolveHandleWithFormat reads a handle (applying its selector). A handle without a selector
+// that is larger than maxBytes is refused before its payload is read.
+func resolveHandleWithFormat(store *Store, refURI string, maxBytes int64) ([]byte, Format, error) {
 	id, selector, hasSelector := splitRefURI(refURI)
 	blob, ok := store.Get(id)
 	if !ok {
 		return nil, "", fmt.Errorf("zero-copy handle %q not found or expired", refURI)
+	}
+	if (!hasSelector || selector == "") && int64(blob.SizeBytes) > maxBytes {
+		return nil, "", fmt.Errorf("%w: handle %q is %d bytes and only %d bytes remain in this call",
+			ErrResolveLimit, refURI, blob.SizeBytes, max(maxBytes, 0))
 	}
 	raw, err := blob.ReadBytes()
 	if err != nil {
