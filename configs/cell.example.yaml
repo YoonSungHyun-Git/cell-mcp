@@ -77,6 +77,9 @@ dataplane:
   ttl: 30m              # Automatic expiration TTL for unused handles
   max_resolve_mb: 64    # Max handle data resolved into one tool call's arguments (repeated handles count each time)
   max_pipe_steps: 16    # Max steps in one cell__ref_pipe call
+  spill_structured: false # Tools that declare an outputSchema pass through unspilled (a handle card has no structuredContent, which validating clients reject); true spills them too
+  spill_images: false   # Images reach clients as ImageContent; true turns large images into cell-ref:// handle cards
+  image_threshold_bytes: 0 # Image size that spills when spill_images is true (0 = threshold_bytes)
 
 # Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)
 discovery:
