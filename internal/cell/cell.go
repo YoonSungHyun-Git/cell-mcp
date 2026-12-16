@@ -500,8 +500,24 @@ func toolTitle(t *mcp.Tool) string {
 }
 
 // SearchToolsSnapshot returns a JSON-serializable tool search result for the gateway UI/REST API.
-func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int) any {
-	ranked := c.reg.RankTools(ctx, query, "", limit)
+// An exact Name returns only that tool; an empty Query lists every tool by name.
+func (c *Cell) SearchToolsSnapshot(ctx context.Context, q membrane.ToolQuery) any {
+	var ranked []registry.ScoredTool
+	switch {
+	case q.Name != "":
+		if entry, ok := c.reg.LookupTool(q.Name); ok {
+			ranked = []registry.ScoredTool{{Entry: entry}}
+		}
+	case strings.TrimSpace(q.Query) == "":
+		for i, e := range c.reg.AllTools() { // sorted by name
+			if q.Limit > 0 && i >= q.Limit {
+				break
+			}
+			ranked = append(ranked, registry.ScoredTool{Entry: e})
+		}
+	default:
+		ranked = c.reg.RankTools(ctx, q.Query, "", q.Limit)
+	}
 	type item struct {
 		Name        string  `json:"name"`
 		Server      string  `json:"server"`
@@ -521,12 +537,24 @@ func (c *Cell) SearchToolsSnapshot(ctx context.Context, query string, limit int)
 			Server:      r.Entry.ServerName,
 			Description: r.Entry.Tool.Description,
 			Score:       r.Score,
-			InputSchema: r.Entry.Tool.InputSchema,
+			InputSchema: schemaIf(q.Schema, r.Entry.Tool.InputSchema),
 			ReadOnly:    r.Entry.Tool.Annotations != nil && r.Entry.Tool.Annotations.ReadOnlyHint,
 			Title:       toolTitle(r.Entry.Tool),
 		})
 	}
 	return map[string]any{"tools": out}
+}
+
+func schemaIf(want bool, schema any) any {
+	if !want {
+		return nil
+	}
+	return schema
+}
+
+// RecentErrors lists recent failed tool calls, newest first.
+func (c *Cell) RecentErrors(server, tool string, limit int) any {
+	return c.metrics.RecentErrors(server, tool, limit)
 }
 
 // InvokeTool executes any merged downstream tool by its qualified name through the Cell's homeostasis layer.
@@ -553,6 +581,7 @@ func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
 		RetryFunc:       c.RetryServer,
 		EventsFunc:      func(window time.Duration, limit int) any { return c.Activity(window, limit) },
 		SearchToolsFunc: c.SearchToolsSnapshot,
+		ErrorsFunc:      c.RecentErrors,
 		CallToolFunc:    c.InvokeTool,
 		OnListen: func(boundAddr string) {
 			if err := c.AnnouncePeer(ctx, boundAddr); err != nil {

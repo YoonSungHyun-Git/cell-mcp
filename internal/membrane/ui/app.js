@@ -1,5 +1,6 @@
 // cell-mcp gateway dashboard.
-// Data: /status every 3 s, /api/v1/metrics/history (10 s samples) every ~9 s, /api/v1/tools on search.
+// Data: /status every 3 s, /api/v1/metrics/history (10 s samples) every ~9 s, the tool catalog
+// (/api/v1/tools) once per catalog change, and /api/v1/errors when a drill-down opens.
 // Safety rules: strings from the gateway or downstream servers (server, tool, source, error
 // text, descriptions, schemas) reach the DOM only through textContent, form values, option
 // text or data-* attributes. Events are attached with addEventListener. Dynamic class names
@@ -8,7 +9,8 @@
 const $ = id => document.getElementById(id);
 const WINDOW_S = 300;          // "last 5 min" window used by rates and percentiles
 const SNAP_KEEP_MS = 7 * 60e3; // keep a little more than the window
-const OVERVIEW_ROWS = 7;
+const OVERVIEW_ROWS = 6;
+const SERVER_ROWS = 5;
 const STATE_ORDER = { isolated: 0, stopped: 1, degraded: 2, connecting: 3, healthy: 4 };
 const STATE_LABEL = { healthy: 'Healthy', degraded: 'Degraded', isolated: 'Isolated', connecting: 'Connecting', stopped: 'Stopped' };
 const SPECIAL = { '__gateway__': 'gateway (built-in)', '__unknown__': 'unknown tool', '__other__': 'other tools' };
@@ -24,9 +26,21 @@ const ui = {
   filter: 'all',
   registerOpen: '',
   events: [],
+  evGroups: {},
   eventsAll: false,
   metricsServer: '',
   tools: [],
+  toolsTotal: undefined,
+  toolGroup: 'all',
+  pendingPick: '',
+  metricsFailing: false,
+  metricsPage: 0,
+  ovPage: 0,
+  srvPage: 0,
+  toolsView: 'metrics',
+  selServer: '',
+  srvErrors: { key: '', list: [] },
+  errDlg: { opts: {}, records: [], idx: 0, view: 'parsed', loading: false },
   selected: null,
   jsonMode: false,
   memo: {},
@@ -64,6 +78,12 @@ function versionText(v) {
   return /^\d/.test(v) ? 'v' + v : v;
 }
 
+// Development builds carry a Go pseudo-version (v1.4.1-0.20261216034728-9d73e10541b5+dirty);
+// the header shows "dev build 9d73e10" and keeps the full string in a tooltip.
+function shortVersion(v) {
+  const m = /-0\.\d{14}-([0-9a-f]{7})[0-9a-f]*(\+dirty)?$/.exec(v || '');
+  return m ? 'dev build ' + m[1] + (m[2] ? '+' : '') : versionText(v);
+}
 function durationText(sec) {
   sec = Math.max(0, Math.round(sec));
   if (sec < 60) return sec + ' s';
@@ -90,6 +110,89 @@ function stateNode(state) {
   return n;
 }
 
+// ---------- error text ----------
+// Error messages come from downstream servers in many shapes: plain text, Go error chains
+// ("calling x: sending y: dial tcp: refused") or JSON. These helpers turn them into a short
+// headline for tables and a structured view for the drill-down. The kind labels are fixed text.
+const ERR_KINDS = [
+  ['Blocked by policy', /blocked by policy/i],
+  ['Timed out', /deadline exceeded|timed? ?out\b|timeout/i],
+  ['Unavailable', /currently unavailable|connection refused|connectex|no connection could|not connected|broken pipe|\bEOF\b|unavailable/i],
+  ['Invalid input', /validat|invalid argument|unrecognized key|missing required|want "/i],
+  ['Not found', /no such file|not found|enoent|does not exist|unknown tool/i],
+];
+function errKind(msg) {
+  for (const [label, re] of ERR_KINDS) if (re.test(msg)) return label;
+  return 'Tool error';
+}
+// A JSON object or array in the message, whole or after a text prefix.
+function errJSON(msg) {
+  const s = String(msg || '').trim();
+  for (const open of ['{', '[']) {
+    const i = s.indexOf(open);
+    if (i < 0) continue;
+    try {
+      const v = JSON.parse(s.slice(i));
+      if (v && typeof v === 'object') return { prefix: s.slice(0, i).replace(/[:\s]+$/, ''), value: v };
+    } catch (e) { /* not JSON */ }
+  }
+  return null;
+}
+function jsonMessage(v) {
+  if (!v || typeof v !== 'object') return '';
+  const e = v.error !== undefined ? v.error : v;
+  if (typeof e === 'string') return e;
+  if (e && typeof e === 'object') return String(e.message || e.detail || e.reason || e.title || v.message || '');
+  return String(v.message || '');
+}
+const ERR_PREFIX = /^(error executing tool [\w.-]+:\s*|input validation error:\s*|mcp error -?\d+:\s*)/i;
+function parseError(msg) {
+  msg = String(msg || '');
+  const json = errJSON(msg);
+  const parts = json || /^\s*[{[]/.test(msg) ? [] : msg.split(/:\s+(?=\S)/).map(x => x.trim()).filter(Boolean);
+  let summary = json ? (jsonMessage(json.value) || json.prefix) : msg.replace(ERR_PREFIX, '');
+  // last_error is cut at 300 bytes, which breaks JSON; still find its message field.
+  const cutMsg = !json && /^\s*[{[]/.test(msg) && msg.match(/"(?:message|detail|reason)"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (cutMsg) { try { summary = JSON.parse('"' + cutMsg[1] + '"'); } catch (e) { summary = cutMsg[1]; } }
+  summary = (summary || msg).split('\n')[0].trim();
+  return { kind: errKind(msg), summary, json, chain: parts.length >= 3 ? parts : [] };
+}
+// Flattens JSON into path/value rows for a readable key-value list.
+function flattenJSON(v, path, out, depth) {
+  if (out.length >= 40) return out;
+  if (v && typeof v === 'object' && depth < 4) {
+    const entries = Array.isArray(v) ? v.map((x, i) => [String(i), x]) : Object.entries(v);
+    if (!entries.length) out.push([path || 'value', Array.isArray(v) ? '[]' : '{}']);
+    entries.forEach(([k, x]) => flattenJSON(x, path ? path + '.' + k : k, out, depth + 1));
+  } else {
+    out.push([path || 'value', v === null ? 'null' : typeof v === 'object' ? JSON.stringify(v) : String(v)]);
+  }
+  return out;
+}
+function toolLabel(name) { return SPECIAL[name] || name; }
+// One-line error for a table cell: kind, headline, and how long ago. Opens the drill-down.
+function errButton(msg, ts, act, data) {
+  const p = parseError(msg);
+  const b = h('button', 'err-btn');
+  b.type = 'button';
+  b.dataset.act = act;
+  Object.keys(data).forEach(k => { b.dataset[k] = data[k]; });
+  b.appendChild(h('span', 'err-kind', p.kind));
+  b.appendChild(h('span', 'err-msg', p.summary));
+  if (ts) b.appendChild(h('span', 'err-when')).appendChild(liveTime('ago', ts));
+  b.title = p.summary + ' (click for details)';
+  return b;
+}
+function kvRows(dl, rows) {
+  dl.replaceChildren();
+  rows.forEach(([k, v]) => {
+    dl.appendChild(h('dt', null, k));
+    const dd = h('dd');
+    if (v instanceof Node) dd.appendChild(v); else dd.textContent = v;
+    dl.appendChild(dd);
+  });
+}
+
 // ---------- auth & fetch ----------
 function getToken() { return sessionStorage.getItem('cell_mcp_token') || ''; }
 async function api(url, opts = {}) {
@@ -97,7 +200,9 @@ async function api(url, opts = {}) {
   const tok = getToken();
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
   const r = await fetch(url, Object.assign({}, opts, { headers }));
-  if (r.status === 401) $('authNotice').classList.remove('hidden');
+  // While the token field is open the user is already answering the notice; showing it
+  // again on the next poll would only cover the page.
+  if (r.status === 401 && $('tokenPop').classList.contains('hidden')) $('authNotice').classList.remove('hidden');
   return r;
 }
 function postJSON(url, body) {
@@ -254,8 +359,19 @@ function worstTool(server) {
 // ---------- header ----------
 function renderHeader() {
   const s = ui.status;
-  $('cellMeta').textContent = [s.cell_id || s.cell_name, versionText(s.version), location.host,
-    s.uptime_seconds !== undefined ? 'up ' + durationText(s.uptime_seconds) : ''].filter(Boolean).join(' · ');
+  const items = [
+    [s.cell_id || s.cell_name, 'mono', ''],
+    [shortVersion(s.version), '', versionText(s.version)],
+    [location.host, 'mono', ''],
+    [s.uptime_seconds !== undefined ? 'up ' + durationText(s.uptime_seconds) : '', '', ''],
+  ].filter(i => i[0]);
+  if (changed('header', items)) {
+    $('cellMeta').replaceChildren(...items.map(([text, cls, title]) => {
+      const n = h('span', 'meta-item' + (cls ? ' ' + cls : ''), text);
+      if (title && title !== text) n.title = title;
+      return n;
+    }));
+  }
   document.title = 'cell-mcp · ' + (s.cell_name || s.cell_id || 'gateway');
 }
 function renderUpdated() {
@@ -272,11 +388,15 @@ function renderUpdated() {
 // ---------- overview ----------
 function renderAttention(rows) {
   const bad = sortRows(rows.filter(needsAttention));
-  const box = $('attention');
+  updateAlertCount(bad);
   const sig = bad.map(r => [r.name, r.state, r.exhausted, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
   if (!changed('attention', sig)) return;
-  if (!bad.length) { box.classList.add('hidden'); return; }
-  box.classList.remove('hidden');
+  $('alertsPop').classList.toggle('has-alerts', bad.length > 0);
+  if (!bad.length) {
+    $('attTitle').textContent = 'No alerts';
+    $('attRows').replaceChildren(h('p', 'muted small', 'Every server is connected and answering.'));
+    return;
+  }
   $('attTitle').textContent = plural(bad.length, 'server needs', 'servers need') + ' attention';
   const wrap = $('attRows');
   wrap.replaceChildren();
@@ -332,6 +452,32 @@ function renderAttention(rows) {
     wrap.appendChild(row);
   });
   tickCountdowns();
+}
+
+// Minimized stays minimized for the servers it was minimized for; a newly failing
+// server opens the panel again. Kept per browser tab.
+// The count turns red when a server starts failing that the user has not seen in the
+// list yet; opening the list marks them seen. Kept per browser tab.
+const SEEN_KEY = 'cell_mcp_alerts_seen';
+function seenAlerts() { return (sessionStorage.getItem(SEEN_KEY) || '').split('\n').filter(Boolean); }
+function updateAlertCount(bad) {
+  const names = bad.map(r => r.name);
+  const seen = seenAlerts().filter(n => names.includes(n)); // a recovered server is forgotten
+  sessionStorage.setItem(SEEN_KEY, seen.join('\n'));
+  const unseen = names.some(n => !seen.includes(n));
+  const c = $('alertCount');
+  c.textContent = String(bad.length);
+  c.classList.toggle('hidden', !bad.length);
+  c.classList.toggle('unseen', unseen);
+  const label = bad.length ? plural(bad.length, 'server needs', 'servers need') + ' attention' : 'Alerts';
+  $('btnAlerts').title = label;
+  $('btnAlerts').setAttribute('aria-label', label);
+}
+function markAlertsSeen() {
+  if (!ui.status) return;
+  const bad = serverRows().filter(needsAttention);
+  sessionStorage.setItem(SEEN_KEY, bad.map(r => r.name).join('\n'));
+  updateAlertCount(bad);
 }
 
 function renderStrip(rows) {
@@ -436,7 +582,14 @@ function renderSlowest() {
   if (!items.length) { list.appendChild(h('p', 'muted small', 'No tool calls recorded yet.')); return; }
   const max = Math.max(...items.map(i => i.v), 1);
   items.forEach(i => {
-    const row = h('div', 'slow-item');
+    // A row opens that tool in the Tools tab: its stats, last error and inputs.
+    const row = SPECIAL[i.name] ? h('div', 'slow-item') : h('button', 'slow-item as-btn');
+    if (!SPECIAL[i.name]) {
+      row.type = 'button';
+      row.dataset.act = 'pick-tool';
+      row.dataset.tool = i.name;
+      row.setAttribute('aria-label', 'Open ' + i.name + ', p95 ' + Charts.ms(i.v));
+    }
     const name = h('span', 'slow-name', i.name);
     name.title = i.name;
     row.appendChild(name);
@@ -555,6 +708,7 @@ function renderClients() {
 }
 
 // ---------- activity, mesh, access ----------
+const EVENT_BAD = /fail|error|refused|unavailable|lost|opened|stopped|degraded|timeout|exceeded/i;
 const EVENT_TONE = { Breaker: 'bad', Errors: 'bad', Restart: 'warn', Health: 'warn' };
 async function refreshEvents() {
   try {
@@ -563,6 +717,7 @@ async function refreshEvents() {
     const data = await r.json();
     ui.events = data.events || [];
     renderActivity();
+    if (ui.tab === 'servers' && ui.selServer) renderServerEvents(ui.selServer);
   } catch (e) { /* the status poll reports connectivity */ }
 }
 // Fold runs of reconnect failures for the same server into the newest one, even when
@@ -577,13 +732,53 @@ function groupEvents(events) {
       const head = out[open[key]];
       head.folded = (head.folded || 0) + 1;
       head.since = e.ts;
+      head.items.push(e);
       return;
     }
-    out.push(Object.assign({}, e));
+    out.push(Object.assign({}, e, { items: [e] }));
     if (repeat && /^reconnect attempt/.test(e.text)) open[key] = out.length - 1;
     else delete open[key];
   });
   return out;
+}
+// Each activity row is a button that opens the event in full, with links to its server.
+function eventItem(e) {
+  ui.evGroups[e.seq] = e;
+  const li = h('li', 'act-li');
+  const row = h('button', 'act-btn');
+  row.type = 'button';
+  row.dataset.act = 'event-open';
+  row.dataset.seq = String(e.seq);
+  li.appendChild(row);
+  const t = h('time', 'act-time', Charts.clock(Date.parse(e.ts)));
+  t.dateTime = e.ts;
+  t.title = new Date(e.ts).toLocaleString();
+  row.appendChild(t);
+  const kind = Object.prototype.hasOwnProperty.call(EVENT_TONE, e.kind) && /failed|opened|lost|stopped|degraded/.test(e.text)
+    ? EVENT_TONE[e.kind] : '';
+  row.appendChild(h('span', 'act-kind' + (kind ? ' ' + kind : ''), e.kind));
+  const cell = h('div', 'act-cell');
+  const txt = h('span', 'act-text');
+  if (e.server) {
+    txt.appendChild(h('b', null, e.server));
+    txt.appendChild(document.createTextNode(' '));
+  }
+  txt.appendChild(document.createTextNode(e.text));
+  row.title = 'Show details';
+  cell.appendChild(txt);
+  if (e.folded) cell.appendChild(h('div', 'act-note', plural(e.folded, 'earlier failed attempt') + ' since ' + Charts.clock(Date.parse(e.since))));
+  row.appendChild(cell);
+  return li;
+}
+function openEvent(seq) {
+  const g = ui.evGroups[seq];
+  if (!g) return;
+  const records = g.items.map(ev => ({ ts: ev.ts, server: ev.server, message: ev.text, label: ev.kind }));
+  openErrors({
+    title: g.kind + (g.server ? ' · ' + g.server : ''),
+    meta: records.length > 1 ? plural(records.length, 'event') + ' folded into this row · newest first' : 'Activity event',
+    records,
+  });
 }
 function renderActivity() {
   const grouped = groupEvents(ui.events);
@@ -597,28 +792,7 @@ function renderActivity() {
     li.appendChild(h('span', 'empty', 'Nothing happened in the last hour.'));
     ol.appendChild(li);
   }
-  list.forEach(e => {
-    const li = h('li');
-    const t = h('time', 'act-time', Charts.clock(Date.parse(e.ts)));
-    t.dateTime = e.ts;
-    t.title = new Date(e.ts).toLocaleString();
-    li.appendChild(t);
-    const kind = Object.prototype.hasOwnProperty.call(EVENT_TONE, e.kind) && /failed|opened|lost|stopped|degraded/.test(e.text)
-      ? EVENT_TONE[e.kind] : '';
-    li.appendChild(h('span', 'act-kind' + (kind ? ' ' + kind : ''), e.kind));
-    const cell = h('div', 'act-cell');
-    const txt = h('span', 'act-text');
-    if (e.server) {
-      txt.appendChild(h('b', null, e.server));
-      txt.appendChild(document.createTextNode(' '));
-    }
-    txt.appendChild(document.createTextNode(e.text));
-    txt.title = (e.server ? e.server + ' ' : '') + e.text;
-    cell.appendChild(txt);
-    if (e.folded) cell.appendChild(h('div', 'act-note', plural(e.folded, 'earlier failed attempt') + ' since ' + Charts.clock(Date.parse(e.since))));
-    li.appendChild(cell);
-    ol.appendChild(li);
-  });
+  list.forEach(e => ol.appendChild(eventItem(e)));
   const more = $('actMore');
   more.classList.toggle('hidden', grouped.length <= 8);
   more.textContent = ui.eventsAll ? 'Show fewer' : 'Show all ' + grouped.length;
@@ -708,6 +882,28 @@ function renderAccess() {
 }
 
 // ---------- servers table (shared by Overview and Servers) ----------
+function pagerInto(foot, act, page, total, per, always) {
+  const pages = Math.max(1, Math.ceil(total / per));
+  if (!changed('pager-' + act, [page, total, pages])) return;
+  foot.replaceChildren();
+  if (pages <= 1 && !always) return;
+  const start = page * per;
+  foot.appendChild(h('span', null, total ? 'Showing ' + (start + 1) + '–' + Math.min(start + per, total) + ' of ' + total : 'Nothing to show'));
+  const nav = h('div', 'pager-btns');
+  const btn = (label, dir, disabled) => {
+    const b = h('button', 'btn btn-small', label);
+    b.type = 'button';
+    b.dataset.act = act;
+    b.dataset.dir = String(dir);
+    b.disabled = disabled;
+    return b;
+  };
+  nav.appendChild(btn('Previous', -1, page === 0));
+  nav.appendChild(h('span', null, 'Page ' + (page + 1) + ' of ' + pages));
+  nav.appendChild(btn('Next', 1, page >= pages - 1));
+  foot.appendChild(nav);
+}
+
 function renderServerControls(rows) {
   const problems = rows.filter(needsAttention).length;
   document.querySelectorAll('[data-server-controls]').forEach(box => {
@@ -738,9 +934,12 @@ function renderServerTables(rows) {
   const shown = ui.filter === 'problems' ? sorted.filter(needsAttention) : sorted;
   document.querySelectorAll('[data-servers-table]').forEach(table => {
     const where = table.dataset.serversTable;
-    const list = where === 'overview' ? shown.slice(0, OVERVIEW_ROWS) : shown;
-    const sig = list.map(r => [r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.trust, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
-    if (!changed('tbl-' + where, [ui.filter, rows.length, sig])) return;
+    const per = where === 'overview' ? OVERVIEW_ROWS : SERVER_ROWS;
+    const key = where === 'overview' ? 'ovPage' : 'srvPage';
+    ui[key] = Math.max(0, Math.min(ui[key], Math.ceil(shown.length / per) - 1));
+    const list = shown.slice(ui[key] * per, (ui[key] + 1) * per);
+    const sig = list.map(r => [r.name === ui.selServer, r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.trust, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
+    if (!changed('tbl-' + where, [ui.filter, rows.length, ui[key], sig])) return;
     table.replaceChildren();
     const thead = h('thead');
     const hr = h('tr');
@@ -764,9 +963,15 @@ function renderServerTables(rows) {
     }
     list.forEach(r => {
       const tr = h('tr');
+      if (where === 'servers' && r.name === ui.selServer) tr.className = 'is-selected';
       const th = h('th');
       th.scope = 'row';
-      th.appendChild(h('div', 'srv-name', r.name));
+      const nb = h('button', 'name-btn srv-name', r.name);
+      nb.type = 'button';
+      nb.dataset.act = 'select-server';
+      nb.dataset.server = r.name;
+      nb.title = 'Show details for ' + r.name;
+      th.appendChild(nb);
       const sub = [r.peer ? 'Peer cell' : '', plural(r.tools, 'tool'), r.resources ? plural(r.resources, 'resource') : '', r.transport].filter(Boolean).join(' · ');
       const subEl = h('div', 'srv-sub', sub);
       if (r.lease) {
@@ -810,14 +1015,10 @@ function renderServerTables(rows) {
     table.appendChild(tbody);
   });
   tickCountdowns();
-  const foot = $('ovSrvFoot');
-  foot.replaceChildren();
-  if (shown.length > OVERVIEW_ROWS) {
-    foot.appendChild(document.createTextNode('Showing ' + OVERVIEW_ROWS + ' of ' + shown.length + ' · '));
-    const a = h('a', null, 'Show all');
-    a.href = '#servers';
-    foot.appendChild(a);
-  }
+  // Both lists page instead of growing. The Servers tab always shows its pager line so the
+  // card keeps one height; the Overview card already matches the charts beside it.
+  pagerInto($('ovSrvFoot'), 'ov-page', ui.ovPage, shown.length, OVERVIEW_ROWS, false);
+  pagerInto($('srvFoot'), 'srv-page', ui.srvPage, shown.length, SERVER_ROWS, true);
   $('srvSub').textContent = rows.length ? plural(rows.length, 'server') + ' · rates over the ' + minutesLabel(WINDOW_S) : '';
 }
 
@@ -865,48 +1066,119 @@ function toolCalls() {
   ((ui.status && ui.status.metrics && ui.status.metrics.tools) || []).forEach(t => { map[t.tool] = t; });
   return map;
 }
-let toolTimer = null;
-function scheduleToolSearch() { clearTimeout(toolTimer); toolTimer = setTimeout(refreshTools, 200); }
+// The whole catalog, without schemas; a tool's schema is fetched when it is picked.
 async function refreshTools() {
   try {
-    const r = await api('/api/v1/tools?limit=50&q=' + encodeURIComponent($('toolQuery').value));
+    const r = await api('/api/v1/tools?limit=5000&schema=0');
     if (!r.ok) return;
     const data = await r.json();
     ui.tools = data.tools || [];
-    ui.memo.toolList = null;
-    renderToolList();
+    ui.toolsTotal = ui.status ? ui.status.total_tools : ui.tools.length;
+    ui.memo.toolList = ui.memo.catGroups = null;
+    if (ui.status) renderAll();
+    if (ui.pendingPick) { const name = ui.pendingPick; ui.pendingPick = ''; pickTool(name); }
   } catch (e) { /* ignore */ }
 }
+function shortToolName(t) {
+  const p = t.server + '__';
+  return t.name.startsWith(p) ? t.name.slice(p.length) : t.name;
+}
+function toolMatches(t, q) {
+  if (!q) return true;
+  return t.name.toLowerCase().includes(q) || (t.title || '').toLowerCase().includes(q) || (t.description || '').toLowerCase().includes(q);
+}
+function renderCatGroups() {
+  const counts = {};
+  ui.tools.forEach(t => { counts[t.server] = (counts[t.server] || 0) + 1; });
+  const servers = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || a.localeCompare(b));
+  if (ui.toolGroup !== 'all' && !counts[ui.toolGroup]) ui.toolGroup = 'all';
+  if (!changed('catGroups', [servers.map(s => [s, counts[s]]), ui.toolGroup])) return;
+  const box = $('catGroups');
+  box.replaceChildren();
+  [['all', 'All', ui.tools.length]].concat(servers.map(s => [s, serverLabel(s), counts[s]])).forEach(([key, label, n]) => {
+    const b = h('button', null, label);
+    b.type = 'button';
+    b.dataset.act = 'tool-group';
+    b.dataset.group = key;
+    b.setAttribute('aria-pressed', String(ui.toolGroup === key));
+    b.appendChild(h('span', 'cnt', n));
+    box.appendChild(b);
+  });
+}
+// Grouped by server; inside a group, tools that were called come first, busiest first.
 function renderToolList() {
   const calls = toolCalls();
-  const sig = [ui.tools.map(t => t.name), ui.selected && ui.selected.name, ui.tools.map(t => calls[t.name] ? calls[t.name].calls : 0)];
+  const q = $('toolQuery').value.trim().toLowerCase();
+  const shown = ui.tools.filter(t => (ui.toolGroup === 'all' || t.server === ui.toolGroup) && toolMatches(t, q));
+  const sig = [ui.toolGroup, q, shown.map(t => t.name), ui.selected && ui.selected.name, shown.map(t => calls[t.name] ? [calls[t.name].calls, calls[t.name].errors] : 0)];
   if (!changed('toolList', sig)) return;
   const list = $('toolList');
   list.replaceChildren();
-  if (!ui.tools.length) {
-    list.appendChild(h('li', 'empty', $('toolQuery').value ? 'No tools match this search.' : 'No tools available yet.'));
+  if (!shown.length) {
+    list.appendChild(h('li', 'empty', q ? 'No tools match this search.' : 'No tools available yet.'));
     return;
   }
-  ui.tools.forEach(t => {
-    const li = h('li');
-    const b = h('button', 'tool-pick');
-    b.type = 'button';
-    b.dataset.tool = t.name;
-    b.setAttribute('aria-pressed', String(!!(ui.selected && ui.selected.name === t.name)));
-    const top = h('span', 'tp-top');
-    top.appendChild(h('span', 'tp-name', t.name));
-    const c = calls[t.name];
-    top.appendChild(h('span', 'tp-calls', c ? plural(c.calls, 'call') : 'No calls yet'));
-    b.appendChild(top);
-    if (t.description) b.appendChild(h('span', 'tp-desc', t.description));
-    li.appendChild(b);
-    list.appendChild(li);
+  const groups = {};
+  shown.forEach(t => { (groups[t.server] = groups[t.server] || []).push(t); });
+  Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length || a.localeCompare(b)).forEach(server => {
+    const items = groups[server].sort((a, b) => {
+      const ca = calls[a.name] ? calls[a.name].calls : 0, cb = calls[b.name] ? calls[b.name].calls : 0;
+      return cb - ca || a.name.localeCompare(b.name);
+    });
+    const used = items.filter(t => calls[t.name]).length;
+    const head = h('li', 'tl-group');
+    head.appendChild(h('b', null, serverLabel(server)));
+    head.appendChild(h('span', null, plural(items.length, 'tool') + (used ? ' · ' + used + ' called' : '')));
+    list.appendChild(head);
+    items.forEach(t => {
+      const li = h('li');
+      const b = h('button', 'tool-pick');
+      b.type = 'button';
+      b.dataset.tool = t.name;
+      b.title = t.name;
+      b.setAttribute('aria-pressed', String(!!(ui.selected && ui.selected.name === t.name)));
+      const top = h('span', 'tp-top');
+      top.appendChild(h('span', 'tp-name', shortToolName(t)));
+      const c = calls[t.name];
+      const failed = c && c.errors;
+      top.appendChild(h('span', 'tp-calls' + (failed ? ' bad' : ''), c ? plural(c.calls, 'call') + (failed ? ' · ' + failed + ' failed' : '') : 'Not called'));
+      b.appendChild(top);
+      if (t.description) b.appendChild(h('span', 'tp-desc', t.description));
+      li.appendChild(b);
+      list.appendChild(li);
+    });
   });
 }
 function renderToolsHeader() {
   const s = ui.status;
+  if (ui.toolsTotal !== undefined && s.total_tools !== ui.toolsTotal) { ui.toolsTotal = s.total_tools; refreshTools(); }
   const servers = (s.organelles || []).filter(o => o.tool_count > 0).length;
-  $('catSub').textContent = plural(s.total_tools || 0, 'tool') + ' from ' + plural(servers, 'server');
+  const used = ((s.metrics || {}).tools || []).filter(t => t.calls > 0 && !SPECIAL[t.tool]).length;
+  const hidden = (s.access || {}).hidden_by_policy || 0;
+  $('stMetrics').textContent = used + ' called';
+  $('stCatalog').textContent = String(ui.tools.length || s.total_tools || 0);
+  $('catSub').textContent = plural(ui.tools.length || s.total_tools || 0, 'tool') + ' from ' + plural(servers, 'server') + ' · ' + used + ' called'
+    + (hidden ? ' · ' + hidden + ' hidden by policy' : '');
+}
+function renderToolSummary() {
+  const s = ui.status;
+  const tools = ((s.metrics || {}).tools || []);
+  const calls = tools.reduce((a, t) => a + t.calls, 0);
+  const errors = tools.reduce((a, t) => a + t.errors, 0);
+  const failing = tools.filter(t => t.errors > 0).sort((a, b) => b.errors - a.errors);
+  const used = tools.filter(t => t.calls > 0 && !SPECIAL[t.tool]).length;
+  if (!changed('toolSummary', [calls, errors, used, s.total_tools, ui.tools.length, failing.map(t => [t.tool, t.errors])])) return;
+  $('tUsed').textContent = Charts.num(used);
+  $('tUsedSub').textContent = 'of ' + plural(ui.tools.length || s.total_tools || 0, 'tool') + ' in the catalog';
+  $('tCalls').textContent = Charts.num(calls);
+  const ok = $('tOk');
+  ok.textContent = calls ? Charts.pct(calls - errors, calls) : '–';
+  ok.classList.toggle('bad', calls > 0 && errors / calls >= 0.1);
+  $('tOkSub').textContent = calls ? plural(errors, 'failed call') : 'No calls yet';
+  const f = $('tFail');
+  f.textContent = Charts.num(failing.length);
+  f.classList.toggle('bad', failing.length > 0);
+  $('tFailSub').textContent = failing.length ? 'Most: ' + clip(toolLabel(failing[0].tool), 40) : 'Nothing failed';
 }
 
 function schemaType(p) {
@@ -915,12 +1187,12 @@ function schemaType(p) {
   if (p && Array.isArray(p.enum) && p.enum.length) return 'enum';
   return ['string', 'number', 'integer', 'boolean', 'object', 'array'].includes(t) ? t : 'json';
 }
-function selectTool(name) {
+async function selectTool(name) {
   const tool = ui.tools.find(t => t.name === name);
   if (!tool) return;
   ui.selected = tool;
   ui.jsonMode = false;
-  ui.memo.toolList = null;
+  ui.memo.toolList = ui.memo.toolStats = null;
   renderToolList();
   $('runnerEmpty').classList.add('hidden');
   $('runnerBody').classList.remove('hidden');
@@ -932,9 +1204,48 @@ function selectTool(name) {
   $('rJsonWrap').classList.add('hidden');
   $('rForm').classList.remove('hidden');
   $('rToggleJson').textContent = 'Edit as JSON';
-  buildForm(tool.input_schema || {});
+  $('rForm').replaceChildren(h('p', 'no-fields', 'Loading inputs…'));
   ui.memo.toolLat = null;
+  renderToolStats();
   renderToolLatency();
+  $('runner').scrollTop = 0;
+  let schema = tool.input_schema;
+  if (!schema) {
+    try {
+      const r = await api('/api/v1/tools?name=' + encodeURIComponent(name));
+      const data = r.ok ? await r.json() : {};
+      const full = (data.tools || [])[0];
+      schema = (full && full.input_schema) || {};
+      tool.input_schema = schema;
+    } catch (e) { schema = {}; }
+  }
+  if (ui.selected === tool) buildForm(schema);
+}
+// How the picked tool has been doing, shown above its inputs.
+function renderToolStats() {
+  const dl = $('rStats');
+  if (!ui.selected || !ui.status) return;
+  const t = toolCalls()[ui.selected.name];
+  if (!changed('toolStats', [ui.selected.name, t && [t.calls, t.errors, t.p50_latency_ms, t.p95_latency_ms, t.last_error_at]])) return;
+  dl.replaceChildren();
+  const cell = (k, v, cls) => {
+    const d = h('div', cls);
+    d.appendChild(h('dt', null, k));
+    const dd = h('dd');
+    if (v instanceof Node) dd.appendChild(v); else dd.textContent = v;
+    d.appendChild(dd);
+    dl.appendChild(d);
+    return dd;
+  };
+  cell('Calls', t ? Charts.num(t.calls) : '0');
+  const ok = cell('Success', t && t.calls ? Charts.pct(t.calls - t.errors, t.calls) : '–');
+  if (t && t.errors) ok.classList.add(t.errors / t.calls >= 0.1 ? 'txt-bad' : 'txt-warn');
+  cell('p50', t && t.calls ? Charts.ms(t.p50_latency_ms) : '–');
+  cell('p95', t && t.calls ? Charts.ms(t.p95_latency_ms) : '–');
+  if (t && t.last_error) {
+    cell('Last error', errButton(t.last_error, Date.parse(t.last_error_at), 'tool-errors', { tool: t.tool }), 'wide');
+  }
+  tickCountdowns();
 }
 function buildForm(schema) {
   const form = $('rForm');
@@ -1126,12 +1437,67 @@ function renderToolLatency() {
   ]);
 }
 
+// One row of tool metrics. Numbers line up under right-aligned headers; the last error
+// is one line and opens the drill-down.
+const METRIC_PAGE = 20;
+const SERVER_TOOL_ROWS = 10;
+const METRIC_COLS = [['Tool', ''], ['Calls', 'num'], ['Success', 'num'], ['p50', 'num'], ['p95', 'num'], ['Last error', 'err-cell']];
+function metricsHead(table, cols) {
+  const thead = h('thead');
+  const hr = h('tr');
+  cols.forEach(([l, c]) => {
+    const th = h('th', c, l);
+    th.scope = 'col';
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+}
+function metricRow(t, withP50) {
+  const tr = h('tr');
+  const th = h('th', 'tool-cell');
+  th.scope = 'row';
+  if (SPECIAL[t.tool]) th.textContent = toolLabel(t.tool);
+  else {
+    const b = h('button', 'name-btn mono', t.tool);
+    b.type = 'button';
+    b.dataset.act = 'pick-tool';
+    b.dataset.tool = t.tool;
+    b.title = 'Show in the tool catalog';
+    th.appendChild(b);
+  }
+  tr.appendChild(th);
+  tr.appendChild(h('td', 'num', Charts.num(t.calls)));
+  const ok = h('td', 'num', t.calls ? Charts.pct(t.calls - t.errors, t.calls) : '–');
+  if (t.errors) {
+    ok.classList.add(t.errors / t.calls >= 0.1 ? 'txt-bad' : 'txt-warn');
+    ok.appendChild(h('span', 'num-sub', plural(t.errors, 'failed', 'failed')));
+  }
+  tr.appendChild(ok);
+  if (withP50) tr.appendChild(h('td', 'num', Charts.ms(t.p50_latency_ms)));
+  tr.appendChild(h('td', 'num', Charts.ms(t.p95_latency_ms)));
+  const le = h('td', 'err-cell');
+  if (t.last_error) le.appendChild(errButton(t.last_error, Date.parse(t.last_error_at), 'tool-errors', { tool: t.tool }));
+  else le.appendChild(h('span', 'muted', '–'));
+  tr.appendChild(le);
+  return tr;
+}
 function renderMetricsTable() {
   const m = ui.status.metrics || {};
   let rows = (m.tools || []).slice();
   if (ui.metricsServer) rows = rows.filter(t => t.server === ui.metricsServer);
+  const q = $('metQuery').value.trim().toLowerCase();
+  if (q) rows = rows.filter(t => toolLabel(t.tool).toLowerCase().includes(q));
+  const failingCount = rows.filter(t => t.errors > 0).length;
+  if (ui.metricsFailing) rows = rows.filter(t => t.errors > 0);
   rows.sort((a, b) => b.errors - a.errors || b.calls - a.calls || a.tool.localeCompare(b.tool));
-  const sig = [ui.metricsServer, rows.map(t => [t.tool, t.calls, t.errors, t.p50_latency_ms, t.p95_latency_ms, t.last_error])];
+  // One page at a time, so the table never runs on past the screen.
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / METRIC_PAGE));
+  ui.metricsPage = Math.max(0, Math.min(ui.metricsPage, pages - 1));
+  const start = ui.metricsPage * METRIC_PAGE;
+  rows = rows.slice(start, start + METRIC_PAGE);
+  const sig = [ui.metricsServer, ui.metricsFailing, q, ui.metricsPage, total, failingCount, rows.map(t => [t.tool, t.calls, t.errors, t.p50_latency_ms, t.p95_latency_ms, t.last_error_at])];
   if (!changed('metrics', sig)) return;
   const fbox = $('metFilter');
   fbox.replaceChildren();
@@ -1143,42 +1509,304 @@ function renderMetricsTable() {
     chip.appendChild(x);
     fbox.appendChild(chip);
   }
+  const seg = h('div', 'seg');
+  seg.setAttribute('role', 'group');
+  seg.setAttribute('aria-label', 'Filter tools');
+  [[false, 'All called'], [true, 'With errors ' + failingCount]].forEach(([key, label]) => {
+    const b = h('button', null, label);
+    b.type = 'button';
+    b.dataset.act = 'met-filter';
+    b.dataset.failing = key ? '1' : '';
+    b.setAttribute('aria-pressed', String(ui.metricsFailing === key));
+    seg.appendChild(b);
+  });
+  fbox.appendChild(seg);
   const table = $('metricsTable');
   table.replaceChildren();
-  const thead = h('thead');
-  const hr = h('tr');
-  [['Tool', ''], ['Calls', 'num'], ['Errors', 'num'], ['p50', 'num'], ['p95', 'num'], ['Last error', '']].forEach(([l, c]) => {
-    const th = h('th', c, l);
-    th.scope = 'col';
-    hr.appendChild(th);
-  });
-  thead.appendChild(hr);
-  table.appendChild(thead);
+  metricsHead(table, METRIC_COLS);
   const tbody = h('tbody');
   if (!rows.length) {
     const tr = h('tr');
-    const td = h('td', 'empty', ui.metricsServer ? 'No calls recorded for this server.' : 'No tool calls recorded yet.');
-    td.colSpan = 6;
+    const td = h('td', 'empty', q ? 'No called tool matches this filter.' : ui.metricsFailing ? 'No tool has failed.' : ui.metricsServer ? 'No calls recorded for this server.' : 'No tool calls recorded yet.');
+    td.colSpan = METRIC_COLS.length;
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
-  rows.forEach(t => {
-    const tr = h('tr');
-    const th = h('th', 'tool-cell', t.tool);
-    th.scope = 'row';
-    tr.appendChild(th);
-    tr.appendChild(h('td', 'num', Charts.num(t.calls)));
-    const e = h('td', 'num', t.errors ? Charts.num(t.errors) + ' · ' + Charts.pct(t.errors, t.calls) : '0');
-    if (t.errors) e.classList.add(t.errors / t.calls >= 0.1 ? 'txt-bad' : 'txt-warn');
-    tr.appendChild(e);
-    tr.appendChild(h('td', 'num', Charts.ms(t.p50_latency_ms)));
-    tr.appendChild(h('td', 'num', Charts.ms(t.p95_latency_ms)));
-    const le = h('td', 'err-cell', t.last_error || '–');
-    if (t.last_error) le.title = t.last_error;
-    tr.appendChild(le);
-    tbody.appendChild(tr);
-  });
+  rows.forEach(t => tbody.appendChild(metricRow(t, true)));
   table.appendChild(tbody);
+  const pager = $('metPager');
+  pager.replaceChildren();
+  if (total > METRIC_PAGE) {
+    pager.appendChild(h('span', null, 'Showing ' + (start + 1) + '–' + (start + rows.length) + ' of ' + total));
+    const nav = h('div', 'pager-btns');
+    const btn = (label, dir, disabled) => {
+      const b = h('button', 'btn btn-small', label);
+      b.type = 'button';
+      b.dataset.act = 'met-page';
+      b.dataset.dir = String(dir);
+      b.disabled = disabled;
+      return b;
+    };
+    nav.appendChild(btn('Previous', -1, ui.metricsPage === 0));
+    nav.appendChild(h('span', null, 'Page ' + (ui.metricsPage + 1) + ' of ' + pages));
+    nav.appendChild(btn('Next', 1, ui.metricsPage >= pages - 1));
+    pager.appendChild(nav);
+  }
+  tickCountdowns();
+}
+
+// ---------- server detail ----------
+function renderServerDetail(rows) {
+  const box = $('srvDetail');
+  if (!rows.length) { box.classList.add('hidden'); return; }
+  let r = rows.find(x => x.name === ui.selServer);
+  if (!r) { r = sortRows(rows)[0]; ui.selServer = r.name; ui.memo['tbl-servers'] = null; }
+  box.classList.remove('hidden');
+  const m = ui.status.metrics || {};
+  const o = (ui.status.organelles || []).find(x => x.name === r.name) || {};
+  const sm = (m.servers || []).find(x => x.server === r.name) || {};
+  const tools = (m.tools || []).filter(t => t.server === r.name);
+  loadServerErrors(r.name, sm.errors || 0);
+  renderServerEvents(r.name);
+  const sig = [r.name, r.state, r.exhausted, r.lastError, r.restarts, r.breaker, r.synced, r.nextRetry, r.tools, r.resources, r.prompts,
+    r.source, r.trust, o.endpoint, o.server_name, o.server_version, r.win, r.p95, r.rate === null ? null : Math.round(r.rate * 10),
+    sm.calls, sm.errors, tools.map(t => [t.tool, t.calls, t.errors, t.p95_latency_ms, t.last_error_at])];
+  if (!changed('srvDetail', sig)) return;
+
+  $('sdMeta').textContent = [r.peer ? 'Peer cell' : '', r.transport, r.trust ? r.source + ' · ' + r.trust : r.source].filter(Boolean).join(' · ');
+  $('sdName').textContent = r.name;
+  const st = $('sdState');
+  st.replaceChildren(stateNode(r.state));
+  st.appendChild(stateDetail(r));
+
+  const acts = $('sdActions');
+  acts.replaceChildren();
+  if (canRetry(r)) {
+    const b = h('button', 'btn btn-primary', retryLabel(r));
+    b.dataset.act = 'retry';
+    b.dataset.server = r.name;
+    acts.appendChild(b);
+  }
+  const ve = h('button', 'btn', 'View errors');
+  ve.dataset.act = 'view-errors';
+  ve.dataset.server = r.name;
+  acts.appendChild(ve);
+  const de = h('button', 'btn', 'Detach…');
+  de.dataset.act = 'detach';
+  de.dataset.server = r.name;
+  acts.appendChild(de);
+
+  const strip = $('sdStrip');
+  strip.replaceChildren();
+  const stat = (label, value, sub, bad) => {
+    const c = h('div', 'strip-cell');
+    c.appendChild(h('div', 'strip-label', label));
+    c.appendChild(h('div', 'strip-value' + (bad ? ' bad' : ''), value));
+    c.appendChild(h('div', 'strip-sub', sub));
+    strip.appendChild(c);
+  };
+  stat('Calls per minute', r.rate === null ? '–' : r.rate < 10 && r.rate > 0 ? r.rate.toFixed(1) : Charts.num(r.rate), minutesLabel(r.winSec || WINDOW_S));
+  const winBad = !!(r.win && r.win.calls && r.win.errors / r.win.calls >= 0.1);
+  stat('Error rate', r.win && r.win.calls ? Charts.pct(r.win.errors, r.win.calls) : '–',
+    r.win && r.win.calls ? r.win.errors + ' of ' + r.win.calls + ' calls · ' + minutesLabel(r.winSec) : 'No calls in the ' + minutesLabel(r.winSec || WINDOW_S), winBad);
+  stat('p95 latency', r.p95 ? Charts.ms(r.p95) : '–', 'since start');
+  stat('Calls', Charts.num(sm.calls || 0), sm.errors ? plural(sm.errors, 'failed call') + ' since start' : 'since start, none failed', false);
+
+  const b = r.breaker || {};
+  const breaker = [b.state ? b.state.replace('_', '-') : 'unknown'];
+  if (b.consecutive_failures) breaker.push(plural(b.consecutive_failures, 'failure') + ' in a row');
+  breaker.push(Charts.num(b.total_failures || 0) + ' failed / ' + Charts.num(b.total_successes || 0) + ' ok checks');
+  const endpoint = o.endpoint ? h('code', null, o.endpoint) : 'Not shown';
+  const facts = [
+    ['Endpoint', endpoint],
+    ['Reports as', o.server_name ? o.server_name + ' ' + versionText(o.server_version) : 'Not reported'],
+    ['Catalog', [plural(r.tools, 'tool'), plural(r.resources, 'resource'), plural(r.prompts, 'prompt')].join(' · ')],
+    ['Last synced', r.synced ? liveTime('ago', r.synced) : 'Never'],
+    ['Restarts', String(r.restarts)],
+    ['Circuit breaker', breaker.join(' · ')],
+    ['Connection error', r.lastError ? errButton(r.lastError, 0, 'conn-error', { server: r.name }) : 'None'],
+  ];
+  if (r.lease) facts.push(['Lease', liveTime('lease', r.lease)]);
+  kvRows($('sdFacts'), facts);
+
+  const table = $('sdTools');
+  table.replaceChildren();
+  const cols = [['Tool', ''], ['Calls', 'num'], ['Success', 'num'], ['p95', 'num'], ['Last error', 'err-cell']];
+  metricsHead(table, cols);
+  const tbody = h('tbody');
+  tools.sort((a, c) => c.errors - a.errors || c.calls - a.calls || a.tool.localeCompare(c.tool));
+  if (!tools.length) {
+    const tr = h('tr');
+    const td = h('td', 'empty', 'No calls to this server\'s tools yet.');
+    td.colSpan = cols.length;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  tools.slice(0, SERVER_TOOL_ROWS).forEach(t => tbody.appendChild(metricRow(t, false)));
+  table.appendChild(tbody);
+  const foot = $('sdToolsFoot');
+  foot.replaceChildren();
+  if (tools.length > SERVER_TOOL_ROWS) {
+    foot.appendChild(document.createTextNode('Showing the ' + SERVER_TOOL_ROWS + ' with the most errors and calls, of ' + tools.length + ' · '));
+    const more = h('button', 'link-btn', 'See all in Tool metrics');
+    more.type = 'button';
+    more.dataset.act = 'met-server';
+    more.dataset.server = r.name;
+    foot.appendChild(more);
+  }
+  $('sdToolsSub').textContent = tools.length + ' of ' + plural(r.tools, 'tool') + ' called since start';
+  tickCountdowns();
+}
+async function loadServerErrors(server, count) {
+  const key = server + '|' + count;
+  if (ui.srvErrors.key === key) return;
+  ui.srvErrors.key = key;
+  let list = [];
+  try {
+    const r = await api('/api/v1/errors?limit=20&server=' + encodeURIComponent(server));
+    if (r.ok) list = (await r.json()).errors || [];
+  } catch (e) { /* keep empty */ }
+  if (ui.srvErrors.key !== key) return;
+  ui.srvErrors.list = list;
+  const ol = $('sdErrors');
+  ol.replaceChildren();
+  if (!list.length) {
+    const li = h('li');
+    li.appendChild(h('span', 'empty', 'No failed calls recorded for this server.'));
+    ol.appendChild(li);
+  }
+  list.forEach((rec, i) => ol.appendChild(errItem(rec, i, 'srv-err-pick', false)));
+  $('sdAllErrors').classList.toggle('hidden', !list.length);
+}
+function renderServerEvents(server) {
+  const evs = groupEvents(ui.events.filter(e => e.server === server)).slice(0, 10);
+  if (!changed('sdEvents', [server, evs.map(e => [e.seq, e.folded])])) return;
+  const ol = $('sdEvents');
+  ol.replaceChildren();
+  if (!evs.length) {
+    const li = h('li');
+    li.appendChild(h('span', 'empty', 'Nothing happened on this server in the last hour.'));
+    ol.appendChild(li);
+  }
+  evs.forEach(e => ol.appendChild(eventItem(e, false)));
+}
+
+// ---------- error drill-down ----------
+function errItem(rec, i, act, current) {
+  const li = h('li');
+  const b = h('button', 'err-item');
+  b.type = 'button';
+  b.dataset.act = act;
+  b.dataset.idx = String(i);
+  if (current) b.setAttribute('aria-current', 'true');
+  const t = h('time', 'act-time', rec.ts ? Charts.clock(Date.parse(rec.ts)) : 'now');
+  if (rec.ts) t.dateTime = rec.ts;
+  b.appendChild(t);
+  const p = parseError(rec.message);
+  const top = h('span', 'ei-top');
+  top.appendChild(h('span', 'err-kind' + (rec.label && !EVENT_BAD.test(rec.message) ? ' plain' : ''), rec.label || p.kind));
+  top.appendChild(h('span', 'ei-tool', rec.tool ? toolLabel(rec.tool) : serverLabel(rec.server || '')));
+  b.appendChild(top);
+  b.appendChild(h('span', 'err-msg', p.summary));
+  b.title = p.summary;
+  li.appendChild(b);
+  return li;
+}
+// Opens the dialog with errors from the gateway (by server or tool) or with given records.
+async function openErrors(opts) {
+  const d = ui.errDlg;
+  d.opts = opts;
+  d.idx = opts.idx || 0;
+  d.records = opts.records || [];
+  d.loading = !opts.records;
+  $('edTitle').textContent = opts.title || (opts.tool ? toolLabel(opts.tool) : opts.server ? 'Errors from ' + serverLabel(opts.server) : 'Recent errors');
+  const dlg = $('errDlg');
+  if (!dlg.open) dlg.showModal();
+  renderErrDialog();
+  if (opts.records) return;
+  const params = new URLSearchParams({ limit: '100' });
+  if (opts.server) params.set('server', opts.server);
+  if (opts.tool) params.set('tool', opts.tool);
+  try {
+    const r = await api('/api/v1/errors?' + params);
+    d.records = r.ok ? ((await r.json()).errors || []) : [];
+  } catch (e) { d.records = []; }
+  if (d.opts !== opts) return;
+  d.loading = false;
+  renderErrDialog();
+}
+function renderErrDialog() {
+  const d = ui.errDlg;
+  const n = d.records.length;
+  $('edMeta').textContent = d.loading ? 'Loading…' : d.opts.records ? (d.opts.meta || '') : n ? plural(n, 'failed call') + ' kept · newest first' : '';
+  const ol = $('edList');
+  ol.replaceChildren();
+  if (!n && !d.loading) {
+    const li = h('li');
+    li.appendChild(h('span', 'empty', 'No failed calls kept. The gateway keeps the newest 200 across all tools.'));
+    ol.appendChild(li);
+  }
+  d.records.forEach((rec, i) => ol.appendChild(errItem(rec, i, 'err-pick', i === d.idx)));
+  renderErrDetail(d.records[d.idx]);
+}
+function renderErrDetail(rec) {
+  const box = $('edParsed');
+  const raw = $('edRaw');
+  box.replaceChildren();
+  $('edDetail').classList.toggle('hidden', !rec);
+  if (!rec) return;
+  const p = parseError(rec.message);
+  box.appendChild(h('p', 'err-headline', p.summary));
+  const facts = [];
+  if (rec.label) facts.push(['Event', rec.label]);
+  if (!rec.label || EVENT_BAD.test(rec.message)) facts.push(['Kind', p.kind]);
+  if (rec.tool) facts.push(['Tool', toolLabel(rec.tool)]);
+  if (rec.server) facts.push(['Server', serverLabel(rec.server)]);
+  if (rec.ts) facts.push(['When', new Date(rec.ts).toLocaleString()]);
+  if (rec.latency_ms !== undefined) facts.push(['Took', Charts.ms(rec.latency_ms)]);
+  const dl = h('dl', 'kv');
+  kvRows(dl, facts);
+  box.appendChild(dl);
+  if (p.json) {
+    const sec = h('div');
+    sec.appendChild(h('h3', 'h3', 'Fields'));
+    if (p.json.prefix) sec.appendChild(h('p', 'err-note', p.json.prefix));
+    const f = h('dl', 'kv');
+    kvRows(f, flattenJSON(p.json.value, '', [], 0).map(([k, v]) => [k.replace(/^error\./, ''), clip(v, 600)]));
+    f.querySelectorAll('dt').forEach(dt => dt.classList.add('mono', 'small'));
+    sec.appendChild(f);
+    box.appendChild(sec);
+  } else if (p.chain.length) {
+    const sec = h('div');
+    sec.appendChild(h('h3', 'h3', 'Error chain'));
+    sec.appendChild(h('p', 'err-note', 'Outermost step first. The last step is the root cause.'));
+    const ol = h('ol', 'err-chain');
+    p.chain.forEach(c => ol.appendChild(h('li', null, c)));
+    sec.appendChild(ol);
+    box.appendChild(sec);
+  }
+  if (rec.truncated) box.appendChild(h('p', 'err-note', 'The message was longer than 8 KB, so its end was cut.'));
+  // Where to go next: the server's detail page and its failed calls.
+  const srv = rec.server && (ui.status.organelles || []).some(o => o.name === rec.server) ? rec.server : '';
+  if (srv || rec.tool) {
+    const links = h('div', 'err-links');
+    const link = (label, act, data) => {
+      const b = h('button', 'btn btn-small', label);
+      b.type = 'button';
+      b.dataset.act = act;
+      Object.keys(data).forEach(k => { b.dataset[k] = data[k]; });
+      links.appendChild(b);
+    };
+    if (srv) link('Open ' + srv + ' details', 'select-server', { server: srv });
+    if (srv && !ui.errDlg.opts.server) link('Failed calls on ' + srv, 'view-errors', { server: srv });
+    if (rec.tool && !SPECIAL[rec.tool]) link('Open tool', 'pick-tool', { tool: rec.tool });
+    box.appendChild(links);
+  }
+  raw.textContent = rec.message || '';
+  const v = ui.errDlg.view;
+  box.classList.toggle('hidden', v !== 'parsed');
+  raw.classList.toggle('hidden', v !== 'raw');
+  document.querySelectorAll('#edDetail [data-act="err-view"]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === v)));
 }
 
 // ---------- data plane view ----------
@@ -1220,7 +1848,8 @@ function renderAll() {
   renderRegisterSlots();
   renderDataPlaneSummary();
   if (ui.tab === 'overview') { renderCallsChart(); renderSlowest(); renderActivity(); renderMesh(); renderAccess(); }
-  if (ui.tab === 'tools') { renderToolsHeader(); renderToolList(); renderMetricsTable(); renderToolLatency(); }
+  if (ui.tab === 'servers') renderServerDetail(rows);
+  if (ui.tab === 'tools') { renderToolsHeader(); renderToolSummary(); renderCatGroups(); renderToolList(); renderMetricsTable(); renderToolStats(); renderToolLatency(); }
   if (ui.tab === 'dataplane') renderDataPlaneView();
 }
 
@@ -1244,14 +1873,21 @@ function tickCountdowns() {
 
 // ---------- tabs ----------
 function showTab() {
-  const tab = (location.hash || '#overview').slice(1);
+  const [tab, sub] = (location.hash || '#overview').slice(1).split('/');
   ui.tab = ['overview', 'servers', 'tools', 'dataplane'].includes(tab) ? tab : 'overview';
+  ui.toolsView = sub === 'catalog' ? 'catalog' : 'metrics';
+  document.querySelectorAll('[data-tools-view]').forEach(v => v.classList.toggle('hidden', v.dataset.toolsView !== ui.toolsView));
+  document.querySelectorAll('[data-subtab]').forEach(a => {
+    if (a.dataset.subtab === ui.toolsView) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
   document.querySelectorAll('[data-view]').forEach(v => v.classList.toggle('hidden', v.dataset.view !== ui.tab));
   document.querySelectorAll('[data-tab]').forEach(a => {
     if (a.dataset.tab === ui.tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   closeMenus();
-  ['calls', 'slow', 'mem', 'toolLat', 'metrics', 'toolList', 'facts', 'activity', 'mesh', 'access'].forEach(k => { ui.memo[k] = null; });
+  ['calls', 'slow', 'mem', 'toolLat', 'metrics', 'toolList', 'facts', 'activity', 'mesh', 'access', 'srvDetail', 'sdEvents',
+    'toolSummary', 'catGroups', 'toolStats'].forEach(k => { ui.memo[k] = null; });
+  if (ui.tab === 'servers') { ui.srvErrors.key = ''; refreshEvents(); }
   if (ui.tab === 'tools' && !ui.tools.length) refreshTools();
   renderAll();
 }
@@ -1300,7 +1936,7 @@ function togglePopover(btn, pop) {
   }
 }
 function closePopovers() {
-  [['btnConnect', 'connectPop'], ['btnToken', 'tokenPop']].forEach(([b, p]) => {
+  [['btnAlerts', 'alertsPop'], ['btnConnect', 'connectPop'], ['btnToken', 'tokenPop']].forEach(([b, p]) => {
     $(p).classList.add('hidden');
     $(b).setAttribute('aria-expanded', 'false');
   });
@@ -1346,10 +1982,38 @@ async function submitRegister(form) {
   }
 }
 function viewErrors(server) {
-  ui.metricsServer = server;
-  ui.memo.metrics = null;
-  if (location.hash === '#tools') showTab(); else location.hash = '#tools';
-  setTimeout(() => $('metTitle').scrollIntoView({ block: 'start' }), 50);
+  openErrors({ server });
+}
+function selectServer(name) {
+  ui.selServer = name;
+  ui.srvErrors.key = '';
+  ui.memo.srvDetail = ui.memo.sdEvents = ui.memo['tbl-servers'] = null;
+  if (location.hash !== '#servers') { location.hash = '#servers'; return; }
+  renderAll();
+  $('srvDetail').scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+// Jumps from a metrics row to the tool in the catalog, so it can be inspected or run.
+function pickTool(name) {
+  const tool = ui.tools.find(t => t.name === name);
+  if (!tool) {
+    // The catalog loads when the Tools tab first opens; pick the tool once it arrives.
+    if (!ui.tools.length) ui.pendingPick = name;
+    if (location.hash !== '#tools/catalog') location.hash = '#tools/catalog';
+    return;
+  }
+  if (ui.toolGroup !== 'all' && ui.toolGroup !== tool.server) ui.toolGroup = tool.server;
+  if (!toolMatches(tool, $('toolQuery').value.trim().toLowerCase())) $('toolQuery').value = '';
+  ui.memo.catGroups = ui.memo.toolList = null;
+  if (location.hash !== '#tools/catalog') location.hash = '#tools/catalog';
+  renderAll();
+  selectTool(name);
+  // Scroll after the tab switch has laid out; a smooth scroll started earlier gets cut off.
+  setTimeout(() => {
+    $('catTitle').scrollIntoView({ block: 'start' });
+    const list = $('toolList');
+    const item = list.querySelector('[data-tool="' + CSS.escape(name) + '"]');
+    if (item) list.scrollTop = item.offsetTop - list.offsetTop - 40;
+  }, 80);
 }
 
 document.addEventListener('click', ev => {
@@ -1359,8 +2023,10 @@ document.addEventListener('click', ev => {
   const el = t.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
+  if ((act === 'view-errors' || act === 'retry') && el.closest('#alertsPop')) closePopovers();
   if (act === 'filter') {
     ui.filter = el.dataset.filter;
+    ui.ovPage = ui.srvPage = 0;
     renderAll();
   } else if (act === 'open-register') {
     ui.registerOpen = ui.registerOpen === el.dataset.slot ? '' : el.dataset.slot;
@@ -1383,8 +2049,56 @@ document.addEventListener('click', ev => {
     detachServer(el.dataset.server);
   } else if (act === 'clear-metrics-filter') {
     ui.metricsServer = '';
+    ui.metricsPage = 0;
     ui.memo.metrics = null;
     renderAll();
+  } else if (act === 'met-filter') {
+    ui.metricsFailing = !!el.dataset.failing;
+    ui.metricsPage = 0;
+    renderAll();
+  } else if (act === 'ov-page') {
+    ui.ovPage += Number(el.dataset.dir) || 0;
+    renderAll();
+  } else if (act === 'srv-page') {
+    ui.srvPage += Number(el.dataset.dir) || 0;
+    renderAll();
+  } else if (act === 'met-page') {
+    ui.metricsPage += Number(el.dataset.dir) || 0;
+    renderAll();
+    $('metTitle').scrollIntoView({ block: 'nearest' });
+  } else if (act === 'met-server') {
+    ui.metricsServer = el.dataset.server;
+    ui.metricsPage = 0;
+    ui.memo.metrics = null;
+    if (location.hash === '#tools') renderAll(); else location.hash = '#tools';
+    window.scrollTo(0, 0);
+  } else if (act === 'event-open') {
+    openEvent(el.dataset.seq);
+  } else if (act === 'select-server') {
+    if ($('errDlg').open) $('errDlg').close();
+    selectServer(el.dataset.server);
+  } else if (act === 'pick-tool') {
+    if ($('errDlg').open) $('errDlg').close();
+    pickTool(el.dataset.tool);
+  } else if (act === 'tool-group') {
+    ui.toolGroup = el.dataset.group;
+    renderAll();
+    $('toolList').scrollTop = 0;
+  } else if (act === 'tool-errors') {
+    openErrors({ tool: el.dataset.tool });
+  } else if (act === 'conn-error') {
+    const r = (ui.status.organelles || []).find(o => o.name === el.dataset.server);
+    if (r && r.last_error) openErrors({ title: 'Connection error · ' + r.name, records: [{ server: r.name, message: r.last_error }] });
+  } else if (act === 'srv-err-pick') {
+    openErrors({ server: ui.selServer, records: ui.srvErrors.list, idx: Number(el.dataset.idx) || 0, title: 'Errors from ' + serverLabel(ui.selServer) });
+  } else if (act === 'err-pick') {
+    ui.errDlg.idx = Number(el.dataset.idx) || 0;
+    renderErrDialog();
+    const cur = $('edList').querySelector('[aria-current="true"]');
+    if (cur) cur.focus();
+  } else if (act === 'err-view') {
+    ui.errDlg.view = el.dataset.mode === 'raw' ? 'raw' : 'parsed';
+    renderErrDetail(ui.errDlg.records[ui.errDlg.idx]);
   }
 });
 document.addEventListener('submit', ev => {
@@ -1398,8 +2112,15 @@ document.addEventListener('keydown', ev => {
 });
 window.addEventListener('scroll', () => closeMenus(), { passive: true });
 
+$('btnAlerts').addEventListener('click', () => {
+  togglePopover($('btnAlerts'), $('alertsPop'));
+  if (!$('alertsPop').classList.contains('hidden')) markAlertsSeen();
+});
 $('btnConnect').addEventListener('click', () => togglePopover($('btnConnect'), $('connectPop')));
-$('btnToken').addEventListener('click', () => togglePopover($('btnToken'), $('tokenPop')));
+$('btnToken').addEventListener('click', () => {
+  togglePopover($('btnToken'), $('tokenPop'));
+  if (!$('tokenPop').classList.contains('hidden')) $('authNotice').classList.add('hidden');
+});
 $('btnSaveToken').addEventListener('click', () => {
   const tok = $('authInput').value.trim();
   if (tok) sessionStorage.setItem('cell_mcp_token', tok); else sessionStorage.removeItem('cell_mcp_token');
@@ -1430,12 +2151,30 @@ document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click'
   }
   setTimeout(() => { b.textContent = 'Copy'; }, 1500);
 }));
-$('toolQuery').addEventListener('input', scheduleToolSearch);
+$('toolQuery').addEventListener('input', () => renderToolList());
+$('metQuery').addEventListener('input', () => { ui.metricsPage = 0; renderMetricsTable(); });
+$('sdAllErrors').addEventListener('click', () => openErrors({ server: ui.selServer }));
+$('edClose').addEventListener('click', () => $('errDlg').close());
+$('errDlg').addEventListener('click', ev => { if (ev.target === $('errDlg')) $('errDlg').close(); });
+$('edCopy').addEventListener('click', async () => {
+  const rec = ui.errDlg.records[ui.errDlg.idx];
+  if (!rec) return;
+  try { await navigator.clipboard.writeText(rec.message || ''); $('edCopy').textContent = 'Copied'; } catch (e) { $('edCopy').textContent = 'Copy failed'; }
+  setTimeout(() => { $('edCopy').textContent = 'Copy raw'; }, 1500);
+});
 $('toolList').addEventListener('click', ev => {
   const b = ev.target.closest('[data-tool]');
   if (b) selectTool(b.dataset.tool);
 });
 $('rToggleJson').addEventListener('click', toggleJson);
+$('authFix').addEventListener('click', ev => {
+  ev.stopPropagation(); // the document handler would close the popover again
+  $('authNotice').classList.add('hidden');
+  window.scrollTo(0, 0);
+  const pop = $('tokenPop');
+  if (pop.classList.contains('hidden')) togglePopover($('btnToken'), pop);
+  $('authInput').focus();
+});
 $('actMore').addEventListener('click', () => { ui.eventsAll = !ui.eventsAll; renderActivity(); });
 $('rRun').addEventListener('click', runTool);
 $('rForm').addEventListener('keydown', ev => {
@@ -1465,5 +2204,5 @@ setInterval(() => {
   refreshStatus();
   if (ui.ticks % 100 === 0) refreshHistory(true);
   else if (ui.ticks % 3 === 0) refreshHistory(false);
-  if (ui.ticks % 3 === 1 && ui.tab === 'overview') refreshEvents();
+  if (ui.ticks % 3 === 1 && (ui.tab === 'overview' || ui.tab === 'servers')) refreshEvents();
 }, 3000);

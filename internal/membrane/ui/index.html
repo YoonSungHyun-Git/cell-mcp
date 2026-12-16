@@ -13,10 +13,20 @@
   <div class="wrap topbar-row">
     <div class="brand">
       <span class="brand-name">cell-mcp</span>
-      <span class="brand-meta mono" id="cellMeta"></span>
+      <span class="brand-meta" id="cellMeta"></span>
     </div>
     <div class="top-actions">
       <span class="muted" id="updated" aria-live="polite">Connecting…</span>
+      <div class="pop-anchor">
+        <button class="btn btn-icon" id="btnAlerts" aria-expanded="false" aria-controls="alertsPop" aria-label="Alerts" title="Alerts">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 1.75a4 4 0 0 0-4 4v2.6L2.75 11h10.5L12 8.35v-2.6a4 4 0 0 0-4-4Z M6.25 12.75a1.75 1.75 0 0 0 3.5 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+          <span class="alert-count hidden" id="alertCount"></span>
+        </button>
+        <div class="popover alerts-pop hidden" id="alertsPop" role="dialog" aria-labelledby="attTitle">
+          <p class="pop-title" id="attTitle">No alerts</p>
+          <div class="att-body" id="attRows"></div>
+        </div>
+      </div>
       <div class="pop-anchor">
         <button class="btn" id="btnConnect" aria-expanded="false" aria-controls="connectPop">Connect a client</button>
         <div class="popover hidden" id="connectPop" role="dialog" aria-label="Client endpoints">
@@ -51,17 +61,14 @@
   </nav>
 </header>
 
-<div class="notice wrap hidden" id="authNotice" role="alert">
-  The gateway asked for a bearer token. Use <strong>Token</strong> at the top right to enter it.
+<!-- Floats so it never pushes the page down. -->
+<div class="notice hidden" id="authNotice" role="alert">
+  <span>The gateway asked for a bearer token.</span>
+  <button type="button" class="btn btn-small" id="authFix">Enter token</button>
 </div>
 
 <!-- Overview -->
 <main class="wrap view" id="view-overview" data-view="overview">
-  <section class="attention hidden" id="attention" aria-labelledby="attTitle">
-    <h2 id="attTitle"></h2>
-    <div id="attRows"></div>
-  </section>
-
   <section class="strip" aria-label="Summary">
     <div class="strip-cell">
       <div class="strip-label">Servers healthy</div>
@@ -103,15 +110,15 @@
     </div>
   </section>
 
-  <div class="cols">
-    <section class="panel col-main" aria-labelledby="ovSrvTitle">
+  <div class="cols cols-stretch">
+    <section class="panel col-main panel-fill" aria-labelledby="ovSrvTitle">
       <div class="panel-head">
         <h2 id="ovSrvTitle">Servers</h2>
         <div class="head-actions" data-server-controls="overview"></div>
       </div>
       <div data-register-slot="overview"></div>
       <div class="table-scroll"><table class="t" data-servers-table="overview"></table></div>
-      <div class="panel-foot" id="ovSrvFoot"></div>
+      <div class="panel-foot pager" id="ovSrvFoot"></div>
     </section>
 
     <div class="col-side">
@@ -169,62 +176,156 @@
       <div class="head-actions" data-server-controls="servers"></div>
     </div>
     <div data-register-slot="servers"></div>
-    <div class="table-scroll"><table class="t" data-servers-table="servers"></table></div>
+    <div class="table-scroll fixed-rows"><table class="t" data-servers-table="servers"></table></div>
+    <div class="panel-foot pager" id="srvFoot"></div>
   </section>
+
+  <div class="detail hidden" id="srvDetail">
+  <section class="panel" aria-labelledby="sdName">
+    <div class="panel-head">
+      <div class="sd-title">
+        <div class="muted small" id="sdMeta"></div>
+        <h2 class="mono" id="sdName"></h2>
+        <div id="sdState"></div>
+      </div>
+      <div class="head-actions" id="sdActions"></div>
+    </div>
+    <div class="strip strip-inset" id="sdStrip"></div>
+    <div class="split">
+      <div class="split-cell pad">
+        <h3 class="h3">Connection</h3>
+        <dl class="kv" id="sdFacts"></dl>
+      </div>
+      <div class="split-cell">
+        <div class="sub-head"><h3 class="h3">Recent errors</h3><button type="button" class="link-btn" id="sdAllErrors">Open all</button></div>
+        <ol class="err-list" id="sdErrors"></ol>
+      </div>
+    </div>
+  </section>
+  <section class="panel" aria-labelledby="sdToolsTitle">
+    <div class="panel-head"><h2 id="sdToolsTitle">Tools on this server <span class="muted h-sub" id="sdToolsSub"></span></h2></div>
+    <div class="table-scroll"><table class="t" id="sdTools"></table></div>
+    <div class="panel-foot" id="sdToolsFoot"></div>
+  </section>
+  <section class="panel" aria-labelledby="sdEventsTitle">
+    <div class="panel-head"><h2 id="sdEventsTitle">Activity on this server <span class="muted h-sub">last hour</span></h2></div>
+    <ol class="activity" id="sdEvents"></ol>
+  </section>
+  </div>
 </main>
 
 <!-- Tools -->
 <main class="wrap view hidden" id="view-tools" data-view="tools">
-  <div class="cols">
-    <section class="panel col-narrow" aria-labelledby="catTitle">
-      <div class="pad stack">
-        <h2 id="catTitle">Tools <span class="muted h-sub" id="catSub"></span></h2>
-        <label class="field-label" for="toolQuery">Search by name or what it does</label>
-        <input id="toolQuery" type="search" autocomplete="off" />
-      </div>
-      <ul class="tool-list" id="toolList" aria-label="Matching tools"></ul>
-    </section>
+  <section class="strip" aria-label="Tool summary">
+    <div class="strip-cell">
+      <div class="strip-label">Tools used</div>
+      <div class="strip-value" id="tUsed">–</div>
+      <div class="strip-sub" id="tUsedSub"></div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">Calls</div>
+      <div class="strip-value" id="tCalls">–</div>
+      <div class="strip-sub">since start</div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">Success rate</div>
+      <div class="strip-value" id="tOk">–</div>
+      <div class="strip-sub" id="tOkSub"></div>
+    </div>
+    <div class="strip-cell">
+      <div class="strip-label">Tools with errors</div>
+      <div class="strip-value" id="tFail">–</div>
+      <div class="strip-sub" id="tFailSub"></div>
+    </div>
+  </section>
 
-    <section class="panel pad col-wide stack-lg" id="runner" aria-label="Selected tool">
-      <p class="muted" id="runnerEmpty">Pick a tool on the left to see its inputs and run it.</p>
-      <div class="hidden stack-lg" id="runnerBody">
-        <div>
-          <div class="muted small" id="rMeta"></div>
-          <h2 class="tool-title mono" id="rName"></h2>
-          <p class="tool-desc" id="rDesc"></p>
-        </div>
-        <form id="rForm" class="form-grid" novalidate></form>
-        <div class="hidden" id="rJsonWrap">
-          <label class="field-label" for="rJson">Arguments as JSON</label>
-          <textarea id="rJson" rows="8" class="mono" spellcheck="false"></textarea>
-        </div>
-        <div class="run-row">
-          <button type="button" class="link-btn" id="rToggleJson">Edit as JSON</button>
-          <div class="run-right">
-            <span class="warn-text hidden" id="rWarn">This tool changes data. Running it has real effects.</span>
-            <button type="button" class="btn btn-primary" id="rRun">Run tool</button>
-          </div>
-        </div>
-        <div class="result hidden" id="rResult">
-          <div class="result-head"><span class="strong">Result</span><span id="rStatus"></span></div>
-          <pre class="mono" id="rOut"></pre>
-        </div>
-        <div class="hidden" id="rLatWrap">
-          <h3 class="h3">Latency since start <span class="muted h-sub" id="rLatSub"></span></h3>
-          <svg class="hist" id="rLat" role="img" aria-label="Latency distribution for this tool"></svg>
-        </div>
-      </div>
-    </section>
-  </div>
+  <nav class="subtabs" aria-label="Tools pages">
+    <a href="#tools" data-subtab="metrics">Metrics <span class="cnt" id="stMetrics"></span></a>
+    <a href="#tools/catalog" data-subtab="catalog">Catalog <span class="cnt" id="stCatalog"></span></a>
+  </nav>
 
-  <section class="panel" aria-labelledby="metTitle">
+  <section class="panel" data-tools-view="metrics" aria-labelledby="metTitle">
     <div class="panel-head">
       <h2 id="metTitle">Tool metrics <span class="muted h-sub">since start · most errors first</span></h2>
-      <div class="head-actions" id="metFilter"></div>
+      <div class="head-actions">
+        <label class="sr-only" for="metQuery">Filter by tool name</label>
+        <input id="metQuery" class="search" type="search" autocomplete="off" placeholder="Filter by tool name" />
+        <div class="head-actions" id="metFilter"></div>
+      </div>
     </div>
     <div class="table-scroll"><table class="t" id="metricsTable"></table></div>
+    <div class="panel-foot pager" id="metPager"></div>
+  </section>
+
+  <section class="panel hidden" data-tools-view="catalog" aria-labelledby="catTitle">
+    <div class="panel-head">
+      <h2 id="catTitle">Tool catalog <span class="muted h-sub" id="catSub"></span></h2>
+      <div class="head-actions">
+        <label class="sr-only" for="toolQuery">Search tools by name or what they do</label>
+        <input id="toolQuery" class="search" type="search" autocomplete="off" placeholder="Search name or description" />
+      </div>
+    </div>
+    <div class="cat-groups" id="catGroups" role="group" aria-label="Server"></div>
+    <div class="catalog">
+      <ul class="tool-list" id="toolList" aria-label="Tools"></ul>
+      <div class="runner pad stack-lg" id="runner" aria-label="Selected tool">
+        <p class="muted" id="runnerEmpty">Pick a tool to see how it has been doing, its inputs, and to run it.</p>
+        <div class="hidden stack-lg" id="runnerBody">
+          <div>
+            <div class="muted small" id="rMeta"></div>
+            <h2 class="tool-title mono" id="rName"></h2>
+            <p class="tool-desc" id="rDesc"></p>
+          </div>
+          <dl class="mini-stats" id="rStats"></dl>
+          <form id="rForm" class="form-grid" novalidate></form>
+          <div class="hidden" id="rJsonWrap">
+            <label class="field-label" for="rJson">Arguments as JSON</label>
+            <textarea id="rJson" rows="8" class="mono" spellcheck="false"></textarea>
+          </div>
+          <div class="run-row">
+            <button type="button" class="link-btn" id="rToggleJson">Edit as JSON</button>
+            <div class="run-right">
+              <span class="warn-text hidden" id="rWarn">This tool changes data. Running it has real effects.</span>
+              <button type="button" class="btn btn-primary" id="rRun">Run tool</button>
+            </div>
+          </div>
+          <div class="result hidden" id="rResult">
+            <div class="result-head"><span class="strong">Result</span><span id="rStatus"></span></div>
+            <pre class="mono" id="rOut"></pre>
+          </div>
+          <div class="hidden" id="rLatWrap">
+            <h3 class="h3">Latency since start <span class="muted h-sub" id="rLatSub"></span></h3>
+            <svg class="hist" id="rLat" role="img" aria-label="Latency distribution for this tool"></svg>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
+
+<dialog class="dlg" id="errDlg" aria-labelledby="edTitle">
+  <div class="dlg-head">
+    <div>
+      <div class="muted small" id="edMeta"></div>
+      <h2 id="edTitle">Errors</h2>
+    </div>
+    <button type="button" class="menu-btn" id="edClose" aria-label="Close">×</button>
+  </div>
+  <div class="dlg-body">
+    <ol class="err-list" id="edList" aria-label="Failed calls"></ol>
+    <div class="err-detail" id="edDetail">
+      <div class="err-detail-head">
+        <div class="seg" role="group" aria-label="View">
+          <button type="button" data-act="err-view" data-mode="parsed" aria-pressed="true">Parsed</button>
+          <button type="button" data-act="err-view" data-mode="raw" aria-pressed="false">Raw</button>
+        </div>
+        <button type="button" class="btn btn-small" id="edCopy">Copy raw</button>
+      </div>
+      <div class="err-parsed" id="edParsed"></div>
+      <pre class="mono hidden" id="edRaw"></pre>
+    </div>
+  </div>
+</dialog>
 
 <!-- Data plane -->
 <main class="wrap view hidden" id="view-dataplane" data-view="dataplane">
@@ -243,6 +344,8 @@
     </section>
   </div>
 </main>
+
+<!-- Floats over every tab so a failing server never pushes the page around. -->
 
 <template id="tplRegister">
   <form class="register" novalidate>
