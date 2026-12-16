@@ -55,16 +55,31 @@ policy:
     # - "*__exec*"
   # When true, only tools annotated with readOnlyHint=true are exposed and callable
   read_only: false
+  # Every server gets a trust level from how it was found:
+  #   operator   - this config file, the watched config, or the dashboard
+  #   local      - local files you control (mcp.json import, plugin dir)
+  #   network    - Docker, port scan, mDNS peers
+  #   registered - servers that registered through POST /api/v1/register
+  # A more trusted source can take over a server name from a less trusted one, never the reverse.
+  # min_trust hides and blocks tools of servers below this level (empty = allow every level).
+  # min_trust: local
+  # Servers exempt from min_trust after you have reviewed them.
+  # approved_servers: []
 
 # Zero-Copy MCP Data Plane (Direct Tool-to-Tool IPC without LLM Context Round-Trip)
 dataplane:
   enabled: true
   threshold_bytes: 4096 # Tool outputs >= 4KB spill to cell-ref:// handles with schema+sample
-  max_memory_mb: 256    # LRU memory cap for in-RAM zero-copy blobs
-  disk_spill_mb: 10     # Single blobs >= 10MB spill to temp files instead of RAM
-  max_disk_mb: 1024     # LRU disk quota for spilled temp files (default 1GiB)
+  max_memory_mb: 256    # LRU memory cap for in-RAM zero-copy blobs; a single larger result is refused
+  disk_spill_mb: 10     # Single blobs >= 10MB spill to temp files instead of RAM (must be <= max_disk_mb)
+  max_disk_mb: 1024     # LRU disk quota for spilled temp files (default 1GiB); a single larger result is refused
   spill_dir: ""         # Optional custom directory for disk-spilled blobs (default: OS temp dir)
   ttl: 30m              # Automatic expiration TTL for unused handles
+  max_resolve_mb: 64    # Max handle data resolved into one tool call's arguments (repeated handles count each time)
+  max_pipe_steps: 16    # Max steps in one cell__ref_pipe call
+  spill_structured: false # Tools that declare an outputSchema pass through unspilled (a handle card has no structuredContent, which validating clients reject); true spills them too
+  spill_images: false   # Images reach clients as ImageContent; true turns large images into cell-ref:// handle cards
+  image_threshold_bytes: 0 # Image size that spills when spill_images is true (0 = threshold_bytes)
 
 # Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)
 discovery:

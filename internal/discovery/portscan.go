@@ -21,6 +21,10 @@ type PortScanProvider struct {
 	selfCellID string
 	selfAddr   string
 	logger     *slog.Logger
+
+	// minFastInterval floors the localhost/explicit-host rescan interval (default 500ms;
+	// tests lower it so a removal is noticed without waiting half a second).
+	minFastInterval time.Duration
 }
 
 // NewPortScanProvider creates a localhost & same-network LAN auto-discovery provider.
@@ -45,10 +49,15 @@ func NewPortScanProvider(cfg config.PortScanConfig, selfCellID, selfAddr string,
 		selfCellID: selfCellID,
 		selfAddr:   selfAddr,
 		logger:     logger.With("provider", "portscan"),
+
+		minFastInterval: 500 * time.Millisecond,
 	}
 }
 
 func (p *PortScanProvider) Name() string { return "portscan" }
+
+// Trust reports the trust level of servers this provider finds.
+func (p *PortScanProvider) Trust() config.TrustLevel { return config.TrustNetwork }
 
 func (p *PortScanProvider) Start(ctx context.Context) (<-chan Event, error) {
 	portSpecs := p.cfg.Ports
@@ -112,8 +121,8 @@ func (p *PortScanProvider) loop(ctx context.Context, ports []int, out chan<- Eve
 
 	fastHosts, lanHosts := p.splitTargetHosts()
 	fastInterval := minDur(p.cfg.ScanInterval, 3*time.Second)
-	if fastInterval < 500*time.Millisecond {
-		fastInterval = 500 * time.Millisecond
+	if fastInterval < p.minFastInterval {
+		fastInterval = p.minFastInterval
 	}
 
 	// Run LAN CIDR sweeps in an independent background loop so they never stall localhost scans.

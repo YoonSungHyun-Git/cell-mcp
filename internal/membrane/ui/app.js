@@ -46,6 +46,9 @@ function changed(key, data) {
   ui.memo[key] = sig;
   return true;
 }
+// A waiting server can skip its backoff; one that used up its retries can be restarted.
+function canRetry(r) { return (r.state === 'isolated' && !!r.nextRetry) || (r.state === 'stopped' && r.exhausted); }
+function retryLabel(r) { return r.state === 'stopped' ? 'Restart' : 'Retry now'; }
 function knownState(s) { return Object.prototype.hasOwnProperty.call(STATE_ORDER, s) ? s : 'stopped'; }
 function serverLabel(name) { return SPECIAL[name] || name; }
 function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
@@ -195,12 +198,13 @@ function serverRows() {
   const win = windowPair(WINDOW_S);
   return (s.organelles || []).map(o => {
     const row = {
-      name: o.name, state: knownState(o.state), tools: o.tool_count || 0, source: o.source || 'static',
+      name: o.name, state: knownState(o.state), tools: o.tool_count || 0, source: o.source || 'static', trust: o.trust || '',
       peer: !!o.is_peer, transport: o.transport, restarts: o.restarts || 0,
       resources: o.resource_count || 0, prompts: o.prompt_count || 0,
       synced: o.last_synced_at && !o.last_synced_at.startsWith('0001') ? Date.parse(o.last_synced_at) : 0,
       lease: o.lease_ends_at ? Date.parse(o.lease_ends_at) : 0,
       breaker: o.breaker || {}, lastError: o.last_error || '', nextRetry: o.next_retry_at ? Date.parse(o.next_retry_at) : 0,
+      exhausted: !!o.exhausted,
       p95: since[o.name] ? since[o.name].p95_latency_ms : null,
       sinceCalls: since[o.name] ? since[o.name].calls : 0,
       rate: null, win: null, winSec: 0,
@@ -269,7 +273,7 @@ function renderUpdated() {
 function renderAttention(rows) {
   const bad = sortRows(rows.filter(needsAttention));
   const box = $('attention');
-  const sig = bad.map(r => [r.name, r.state, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
+  const sig = bad.map(r => [r.name, r.state, r.exhausted, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
   if (!changed('attention', sig)) return;
   if (!bad.length) { box.classList.add('hidden'); return; }
   box.classList.remove('hidden');
@@ -298,8 +302,11 @@ function renderAttention(rows) {
         detail.appendChild(cd);
       }
     } else if (r.state === 'stopped') {
-      sentence = ' has stopped and will not reconnect on its own.';
-      detail.textContent = r.lastError ? 'Last error: ' + clip(r.lastError, 160) : 'Detach it or restart the gateway to try again.';
+      sentence = r.exhausted
+        ? ' stopped after using up its retries and will not reconnect on its own.'
+        : ' has stopped and will not reconnect on its own.';
+      detail.textContent = r.lastError ? 'Last error: ' + clip(r.lastError, 160)
+        : (r.exhausted ? 'Restart it to try again.' : 'Detach it or restart the gateway to try again.');
     } else {
       sentence = r.state === 'degraded' ? ' is degraded.' : ' is failing many calls.';
       if (winPct) sentence += ' ' + winPct + ' of calls failed in the ' + minutesLabel(r.winSec) + '.';
@@ -315,8 +322,8 @@ function renderAttention(rows) {
     view.dataset.act = 'view-errors';
     view.dataset.server = r.name;
     actions.appendChild(view);
-    if (r.state === 'isolated' && r.nextRetry) {
-      const retry = h('button', 'btn btn-primary', 'Retry now');
+    if (canRetry(r)) {
+      const retry = h('button', 'btn btn-primary', retryLabel(r));
       retry.dataset.act = 'retry';
       retry.dataset.server = r.name;
       actions.appendChild(retry);
@@ -684,6 +691,10 @@ function renderAccess() {
   if ((a.policy_deny || []).length) { if (policy.length) policy.push(' · '); policy.push('Deny ', ...codeList(a.policy_deny)); }
   if (policy.length) policy.push(' · ');
   policy.push('read-only ' + (a.policy_read_only ? 'on' : 'off'));
+  if (a.policy_min_trust) {
+    policy.push(' · minimum trust ' + a.policy_min_trust);
+    if ((a.policy_approved_servers || []).length) policy.push(' (approved ', ...codeList(a.policy_approved_servers), ')');
+  }
   const rows = [
     ['Listening', [h('code', 'mono', a.address || '?'), a.loopback ? ' · this machine only' : ' · reachable from the network']],
     ['Token', token],
@@ -728,7 +739,7 @@ function renderServerTables(rows) {
   document.querySelectorAll('[data-servers-table]').forEach(table => {
     const where = table.dataset.serversTable;
     const list = where === 'overview' ? shown.slice(0, OVERVIEW_ROWS) : shown;
-    const sig = list.map(r => [r.name, r.state, r.tools, r.resources, r.source, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
+    const sig = list.map(r => [r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.trust, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
     if (!changed('tbl-' + where, [ui.filter, rows.length, sig])) return;
     table.replaceChildren();
     const thead = h('thead');
@@ -769,7 +780,7 @@ function renderServerTables(rows) {
       st.appendChild(stateNode(r.state));
       st.appendChild(stateDetail(r));
       tr.appendChild(st);
-      tr.appendChild(h('td', 'muted', r.source));
+      tr.appendChild(h('td', 'muted', r.trust ? r.source + ' · ' + r.trust : r.source));
       tr.appendChild(h('td', 'num', r.rate === null ? '–' : r.rate < 10 && r.rate > 0 ? r.rate.toFixed(1) : Charts.num(r.rate)));
       const errTd = h('td', 'num');
       if (r.win && r.win.calls) {
@@ -788,7 +799,7 @@ function renderServerTables(rows) {
       const btn = h('button', 'menu-btn', '⋯');
       btn.dataset.act = 'row-menu';
       btn.dataset.server = r.name;
-      btn.dataset.canRetry = r.state === 'isolated' && r.nextRetry ? '1' : '';
+      btn.dataset.canRetry = canRetry(r) ? retryLabel(r) : '';
       btn.setAttribute('aria-label', 'Actions for ' + r.name);
       btn.setAttribute('aria-haspopup', 'menu');
       btn.setAttribute('aria-expanded', 'false');
@@ -1266,7 +1277,7 @@ function openRowMenu(button) {
     b.dataset.server = server;
     menu.appendChild(b);
   };
-  if (button.dataset.canRetry) item('Retry now', 'retry');
+  if (button.dataset.canRetry) item(button.dataset.canRetry, 'retry');
   item('View errors', 'view-errors');
   item('Detach…', 'detach', 'danger');
   document.body.appendChild(menu);

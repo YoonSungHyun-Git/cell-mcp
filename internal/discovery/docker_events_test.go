@@ -61,7 +61,13 @@ func TestDockerProviderRealTimeEventsStream(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer mockDocker.Close()
+	// Cancel the provider (which drops its /events connection) before closing the server:
+	// httptest.Server.Close waits for in-flight handlers, and the streaming /events handler
+	// only returns once the client disconnects.
+	defer func() {
+		cancel()
+		mockDocker.Close()
+	}()
 
 	lister := discovery.NewDockerHTTPLister(mockDocker.URL, mockDocker.Client())
 	autoProbe := false

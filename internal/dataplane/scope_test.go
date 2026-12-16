@@ -13,7 +13,7 @@ func TestScopedStoreIsolatesOwners(t *testing.T) {
 	a := root.Scoped("session:a")
 	b := root.Scoped("session:b")
 
-	blob := a.Put("tool", []byte(`[{"x":1}]`), "")
+	blob := put(t)(a.Put("tool", []byte(`[{"x":1}]`), ""))
 
 	if _, ok := a.Get(blob.URI); !ok {
 		t.Fatal("owner must resolve its own handle")
@@ -45,7 +45,7 @@ func TestHandleIDsAreLongAndUnique(t *testing.T) {
 	defer s.Close()
 	seen := make(map[string]bool)
 	for i := 0; i < 2000; i++ {
-		b := s.Put("t", []byte("x"), "")
+		b := put(t)(s.Put("t", []byte("x"), ""))
 		if len(b.ID) != 32 || strings.Trim(b.ID, "0123456789abcdef") != "" {
 			t.Fatalf("handle id must be 128-bit hex, got %q", b.ID)
 		}
@@ -63,9 +63,9 @@ func TestViewStatsCountsOnlyOwnHandles(t *testing.T) {
 	a := root.Scoped("session:a")
 	b := root.Scoped("session:b")
 
-	a.Put("tool", []byte(strings.Repeat("a", 100)), "")
-	a.Put("tool", []byte(strings.Repeat("a", 50)), "")
-	b.Put("tool", []byte(strings.Repeat("b", 7)), "")
+	put(t)(a.Put("tool", []byte(strings.Repeat("a", 100)), ""))
+	put(t)(a.Put("tool", []byte(strings.Repeat("a", 50)), ""))
+	put(t)(b.Put("tool", []byte(strings.Repeat("b", 7)), ""))
 
 	if st := a.ViewStats(); st.ActiveBlobs != 2 || st.UsedBytes != 150 || st.MaxBytes != 1<<20 {
 		t.Errorf("session a stats = %+v, want 2 blobs / 150 bytes / shared max", st)

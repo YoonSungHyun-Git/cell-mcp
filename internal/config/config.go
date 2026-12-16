@@ -55,6 +55,64 @@ type PolicyConfig struct {
 	Allow    []string `yaml:"allow,omitempty" json:"allow,omitempty"`         // Optional allowlist globs (empty = allow all except deny)
 	Deny     []string `yaml:"deny,omitempty" json:"deny,omitempty"`           // Denylist globs (always takes precedence over allow, e.g. "*__delete_*")
 	ReadOnly bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"` // Restrict execution to tools explicitly annotated with readOnlyHint=true
+	// MinTrust hides and blocks tools of servers discovered with a lower trust level
+	// (operator > local > network > registered). Empty allows every level.
+	MinTrust TrustLevel `yaml:"min_trust,omitempty" json:"min_trust,omitempty"`
+	// ApprovedServers lists server names exempt from MinTrust, e.g. a network server the
+	// operator has reviewed.
+	ApprovedServers []string `yaml:"approved_servers,omitempty" json:"approved_servers,omitempty"`
+}
+
+// TrustLevel says how much the gateway trusts a downstream server, based on how it was found.
+type TrustLevel string
+
+const (
+	// TrustOperator: servers in the gateway's own config file or added by the operator.
+	TrustOperator TrustLevel = "operator"
+	// TrustLocal: servers read from local files the user controls (mcp.json, plugin dir).
+	TrustLocal TrustLevel = "local"
+	// TrustNetwork: servers found on the network (Docker, port scan, mDNS peers).
+	TrustNetwork TrustLevel = "network"
+	// TrustRegistered: servers that registered themselves through the register API.
+	TrustRegistered TrustLevel = "registered"
+)
+
+// Rank orders trust levels; higher is more trusted. Unknown levels rank lowest.
+func (t TrustLevel) Rank() int {
+	switch t {
+	case TrustOperator:
+		return 3
+	case TrustLocal:
+		return 2
+	case TrustNetwork:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// Valid reports whether t is one of the defined trust levels.
+func (t TrustLevel) Valid() bool {
+	switch t {
+	case TrustOperator, TrustLocal, TrustNetwork, TrustRegistered:
+		return true
+	}
+	return false
+}
+
+// TrustForSource maps a discovery source name to its trust level. Providers report their
+// own level; this is the fallback for sources that do not (and for tests).
+func TrustForSource(source string) TrustLevel {
+	switch source {
+	case "static", "filewatch", "manual":
+		return TrustOperator
+	case "mcp-json", "plugindir":
+		return TrustLocal
+	case "docker", "portscan", "mdns":
+		return TrustNetwork
+	default:
+		return TrustRegistered
+	}
 }
 
 // DataPlaneConfig configures the Zero-Copy MCP Data Plane (handle-based direct tool-to-tool IPC).
@@ -66,6 +124,41 @@ type DataPlaneConfig struct {
 	MaxDiskMB      int           `yaml:"max_disk_mb,omitempty" json:"max_disk_mb,omitempty"`         // LRU disk spill budget in MiB (default 1024)
 	SpillDir       string        `yaml:"spill_dir,omitempty" json:"spill_dir,omitempty"`             // Optional directory for disk-spilled blobs
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
+	MaxResolveMB   int           `yaml:"max_resolve_mb,omitempty" json:"max_resolve_mb,omitempty"`   // Max MiB of handle data resolved into one tool call's arguments (default 64)
+	MaxPipeSteps   int           `yaml:"max_pipe_steps,omitempty" json:"max_pipe_steps,omitempty"`   // Max steps in one cell__ref_pipe call (default 16)
+
+	// SpillStructured also spills results of tools that declare an outputSchema. Off by default:
+	// a spilled result carries no structuredContent, which clients that validate structured
+	// output against the tool's outputSchema reject, so such results pass through unchanged.
+	SpillStructured bool `yaml:"spill_structured,omitempty" json:"spill_structured,omitempty"`
+	// SpillImages replaces large ImageContent with cell-ref:// handle cards. Off by default so
+	// multimodal clients receive images as ImageContent.
+	SpillImages bool `yaml:"spill_images,omitempty" json:"spill_images,omitempty"`
+	// ImageThresholdBytes is the image data size in bytes at which images spill when SpillImages is on
+	// (0 = use ThresholdBytes).
+	ImageThresholdBytes int `yaml:"image_threshold_bytes,omitempty" json:"image_threshold_bytes,omitempty"`
+}
+
+// validate checks the data plane limits against each other. Zero values mean "use the
+// default" and are skipped, since ApplyDefaults fills them in.
+func (d DataPlaneConfig) validate() error {
+	if d.DiskSpillMB > 0 && d.MaxDiskMB > 0 && d.DiskSpillMB > d.MaxDiskMB {
+		return fmt.Errorf("dataplane.disk_spill_mb (%d) must not exceed dataplane.max_disk_mb (%d): every disk-spilled payload would be rejected",
+			d.DiskSpillMB, d.MaxDiskMB)
+	}
+	if d.ThresholdBytes > 0 && d.DiskSpillMB > 0 && int64(d.ThresholdBytes) >= int64(d.DiskSpillMB)<<20 {
+		return fmt.Errorf("dataplane.threshold_bytes (%d) must be smaller than dataplane.disk_spill_mb (%d MiB)",
+			d.ThresholdBytes, d.DiskSpillMB)
+	}
+	if d.ImageThresholdBytes < 0 {
+		return fmt.Errorf("dataplane.image_threshold_bytes (%d) must not be negative (0 uses dataplane.threshold_bytes)",
+			d.ImageThresholdBytes)
+	}
+	if d.ThresholdBytes > 0 && d.MaxMemoryMB > 0 && int64(d.ThresholdBytes) > int64(d.MaxMemoryMB)<<20 {
+		return fmt.Errorf("dataplane.threshold_bytes (%d) must not exceed dataplane.max_memory_mb (%d MiB)",
+			d.ThresholdBytes, d.MaxMemoryMB)
+	}
+	return nil
 }
 
 // IsEnabled returns whether Zero-Copy Data Plane interception is active (defaults to true).
@@ -271,6 +364,9 @@ type ServerConfig struct {
 	Timeout   time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	Tags      []string          `yaml:"tags,omitempty" json:"tags,omitempty"`
 	IsPeer    bool              `yaml:"is_peer,omitempty" json:"is_peer,omitempty"`
+	// Trust is set by the gateway from the discovery source. It cannot be set in a config
+	// file or a register API request.
+	Trust TrustLevel `yaml:"-" json:"-"`
 }
 
 // IsEnabled returns whether this downstream server should be started (defaults to true).
@@ -455,6 +551,12 @@ func (c *CellConfig) ApplyDefaults() {
 	if c.DataPlane.TTL <= 0 {
 		c.DataPlane.TTL = 30 * time.Minute
 	}
+	if c.DataPlane.MaxResolveMB <= 0 {
+		c.DataPlane.MaxResolveMB = 64
+	}
+	if c.DataPlane.MaxPipeSteps <= 0 {
+		c.DataPlane.MaxPipeSteps = 16
+	}
 	if c.Discovery.ScanInterval <= 0 {
 		c.Discovery.ScanInterval = 10 * time.Second
 	}
@@ -598,6 +700,12 @@ func (c *CellConfig) Validate() error {
 	case MeshRolePeer, MeshRoleHub, MeshRoleLeaf:
 	default:
 		return fmt.Errorf("unsupported mesh role %q (expected peer, hub, or leaf)", c.Mesh.Role)
+	}
+	if err := c.DataPlane.validate(); err != nil {
+		return err
+	}
+	if c.Policy.MinTrust != "" && !c.Policy.MinTrust.Valid() {
+		return fmt.Errorf("unsupported policy.min_trust %q (expected operator, local, network, or registered)", c.Policy.MinTrust)
 	}
 
 	seen := make(map[string]struct{}, len(c.Servers)+len(c.Mesh.Peers))

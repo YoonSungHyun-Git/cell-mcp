@@ -3,6 +3,7 @@ package cell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -45,6 +46,8 @@ type AccessStatus struct {
 	PolicyAllow                 []string `json:"policy_allow,omitempty"`
 	PolicyDeny                  []string `json:"policy_deny,omitempty"`
 	PolicyReadOnly              bool     `json:"policy_read_only"`
+	PolicyMinTrust              string   `json:"policy_min_trust,omitempty"`
+	PolicyApprovedServers       []string `json:"policy_approved_servers,omitempty"`
 	HiddenByPolicy              int      `json:"hidden_by_policy"`
 	MetaThreshold               int      `json:"meta_threshold"`
 }
@@ -133,6 +136,10 @@ type Cell struct {
 	providers        []discovery.Provider
 	startedAt        time.Time
 
+	// nameLocks serializes attach and detach per server name (name -> *sync.Mutex), so two
+	// discovery sources racing on one name cannot both start an organelle for it.
+	nameLocks sync.Map
+
 	mu         sync.RWMutex
 	organelles map[string]*Organelle
 	announcer  *mesh.Announcer
@@ -182,15 +189,17 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		opt(c)
 	}
 	c.reg = registry.New(registry.NewSemanticRouter(cfg.Routing.Mode, c.embedder))
+	c.policy.trustOf = c.serverTrust
 	c.dataPlane = dataplane.NewStore(dataplane.StoreConfig{
-		Enabled:        cfg.DataPlane.IsEnabled(),
-		ThresholdBytes: cfg.DataPlane.ThresholdBytes,
-		MaxMemoryBytes: int64(cfg.DataPlane.MaxMemoryMB) << 20,
-		DiskSpillBytes: cfg.DataPlane.DiskSpillMB << 20,
-		MaxDiskBytes:   int64(cfg.DataPlane.MaxDiskMB) << 20,
-		SpillDir:       cfg.DataPlane.SpillDir,
-		DefaultTTL:     cfg.DataPlane.TTL,
-		ReapInterval:   time.Minute,
+		Enabled:         cfg.DataPlane.IsEnabled(),
+		ThresholdBytes:  cfg.DataPlane.ThresholdBytes,
+		MaxMemoryBytes:  int64(cfg.DataPlane.MaxMemoryMB) << 20,
+		DiskSpillBytes:  cfg.DataPlane.DiskSpillMB << 20,
+		MaxDiskBytes:    int64(cfg.DataPlane.MaxDiskMB) << 20,
+		SpillDir:        cfg.DataPlane.SpillDir,
+		DefaultTTL:      cfg.DataPlane.TTL,
+		ReapInterval:    time.Minute,
+		MaxResolveBytes: int64(cfg.DataPlane.MaxResolveMB) << 20,
 	})
 	c.logger = c.logger.With("cell_id", cfg.Cell.ID, "cell_name", cfg.Cell.Name)
 
@@ -300,8 +309,12 @@ func (c *Cell) Start(ctx context.Context) error {
 			c.Shutdown()
 			return fmt.Errorf("starting discovery provider %q: %w", p.Name(), err)
 		}
+		trust := config.TrustForSource(p.Name())
+		if tp, ok := p.(discovery.Trusted); ok {
+			trust = tp.Trust()
+		}
 		c.wg.Add(1)
-		go func(providerName string, ch <-chan discovery.Event) {
+		go func(trust config.TrustLevel, ch <-chan discovery.Event) {
 			defer c.wg.Done()
 			for {
 				select {
@@ -311,10 +324,12 @@ func (c *Cell) Start(ctx context.Context) error {
 					if !ok {
 						return
 					}
+					// The provider's level always wins over anything carried in the event.
+					ev.Server.Trust = trust
 					c.handleDiscoveryEvent(ev)
 				}
 			}
-		}(p.Name(), evCh)
+		}(trust, evCh)
 	}
 
 	c.wg.Add(1)
@@ -434,25 +449,42 @@ func (c *Cell) RegisterServer(srv config.ServerConfig, ttl time.Duration) error 
 	if org := c.getOrganelle(srv.Name); org != nil && org.source != c.pushProvider.Name() {
 		return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srv.Name, org.source)
 	}
-	return c.pushProvider.Register(srv, ttl)
+	if err := c.pushProvider.Register(srv, ttl); err != nil {
+		if errors.Is(err, discovery.ErrBusy) {
+			return fmt.Errorf("%w: %v", membrane.ErrUnavailable, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // UnregisterServer detaches a server previously registered via API (or any attached server by name).
 func (c *Cell) UnregisterServer(name string) error {
 	if c.pushProvider != nil {
-		if err := c.pushProvider.Unregister(name); err == nil {
+		err := c.pushProvider.Unregister(name)
+		switch {
+		case err == nil:
 			return nil
+		case errors.Is(err, discovery.ErrBusy):
+			return fmt.Errorf("%w: %v", membrane.ErrUnavailable, err)
 		}
 	}
 	return c.DetachServer(name)
 }
 
 // RetryServer skips the remaining reconnect backoff of a server that is waiting to
-// reconnect. It returns ErrNotWaiting when the server is connected or connecting.
+// reconnect, or restarts a server that stopped after health.restart.max_retries.
+// It returns ErrNotWaiting when the server is connected or connecting.
 func (c *Cell) RetryServer(name string) error {
 	org := c.getOrganelle(name)
 	if org == nil {
 		return fmt.Errorf("server %q not found", name)
+	}
+	if org.Exhausted() {
+		// The supervisor gave up after max_retries: start a fresh organelle with the same
+		// config and source, which gets a full set of retries again.
+		c.logger.Info("restarting downstream server stopped after max retries", "server", name)
+		return c.attachServerWithSource(org.cfg, org.source)
 	}
 	if !org.RetryNow() {
 		return membrane.ErrNotWaiting
@@ -578,6 +610,23 @@ func (c *Cell) AttachServer(srvCfg config.ServerConfig) error {
 	return c.attachServerWithSource(srvCfg, "manual")
 }
 
+// serverTrust reports the trust level of an attached downstream server.
+func (c *Cell) serverTrust(name string) (config.TrustLevel, bool) {
+	org := c.getOrganelle(name)
+	if org == nil {
+		return "", false
+	}
+	return org.trust(), true
+}
+
+// lockServerName takes the per-name attach/detach lock and returns its unlock function.
+func (c *Cell) lockServerName(name string) func() {
+	v, _ := c.nameLocks.LoadOrStore(name, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string) error {
 	if err := config.ValidateServerConfig(srvCfg); err != nil {
 		return err
@@ -585,6 +634,10 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 	if !srvCfg.IsEnabled() {
 		return nil
 	}
+	if srvCfg.Trust == "" {
+		srvCfg.Trust = config.TrustForSource(source)
+	}
+	defer c.lockServerName(srvCfg.Name)()
 
 	c.mu.Lock()
 	runCtx := c.runCtx
@@ -594,12 +647,13 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 	}
 	if existing, ok := c.organelles[srvCfg.Name]; ok {
 		// Skip restarting a healthy/active organelle if its effective config did not change.
-		if existing.cfg.Equal(srvCfg) {
+		// An organelle that gave up after max_retries is replaced, so rediscovery revives it.
+		if existing.cfg.Equal(srvCfg) && !existing.Exhausted() {
 			c.mu.Unlock()
 			return nil
 		}
 		// A source may only replace a same-named server it owns, or one from a less trusted source.
-		if existing.source != source && sourceTrustTier(source) <= sourceTrustTier(existing.source) {
+		if existing.source != source && srvCfg.Trust.Rank() <= existing.trust().Rank() {
 			owner := existing.source
 			c.mu.Unlock()
 			c.logger.Warn("rejected downstream server name conflict",
@@ -664,6 +718,7 @@ func (c *Cell) DetachServer(name string) error {
 }
 
 func (c *Cell) detachServerWithSource(name, expectedSource string) error {
+	defer c.lockServerName(name)()
 	c.mu.Lock()
 	org, ok := c.organelles[name]
 	if ok && expectedSource != "" && org.source != expectedSource {
@@ -681,6 +736,9 @@ func (c *Cell) detachServerWithSource(name, expectedSource string) error {
 	}
 	org.Stop()
 	c.onOrganelleDisconnect(name)
+	// A detached server is gone for good: drop its per-tool metrics so long-running
+	// gateways do not fill the tracked-tool limit with servers that no longer exist.
+	c.metrics.RemoveServer(name)
 	c.logger.Info("detached downstream organelle", "server", name, "source", org.source)
 	if expectedSource == "" {
 		c.recordEvent(EventKindServer, name, "detached through the API")
@@ -760,6 +818,8 @@ func (c *Cell) accessStatus() AccessStatus {
 		PolicyAllow:                 slices.Clone(c.cfg.Policy.Allow),
 		PolicyDeny:                  slices.Clone(c.cfg.Policy.Deny),
 		PolicyReadOnly:              c.cfg.Policy.ReadOnly,
+		PolicyMinTrust:              string(c.cfg.Policy.MinTrust),
+		PolicyApprovedServers:       slices.Clone(c.cfg.Policy.ApprovedServers),
 		HiddenByPolicy:              hidden,
 		MetaThreshold:               c.cfg.Routing.MetaThreshold,
 	}
@@ -1052,20 +1112,4 @@ func normalizeEndpointURL(raw string) string {
 	s = strings.TrimRight(s, "/")
 	s = strings.ReplaceAll(s, "://localhost:", "://127.0.0.1:")
 	return s
-}
-
-// sourceTrustTier ranks discovery sources. A server name owned by one source can only be
-// taken over by a strictly more trusted source, so network-discovered or self-registered
-// servers can never replace servers defined in local configuration.
-func sourceTrustTier(source string) int {
-	switch source {
-	case "static", "filewatch", "manual":
-		return 3 // operator configuration
-	case "mcp-json", "plugindir":
-		return 2 // local files
-	case "docker", "portscan", "mdns":
-		return 1 // network discovery
-	default:
-		return 0 // remote self-registration (register-api) and unknown sources
-	}
 }

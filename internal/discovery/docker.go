@@ -100,6 +100,9 @@ func NewDockerProvider(cfg config.DockerScanConfig, lister ContainerLister, logg
 
 func (p *DockerProvider) Name() string { return "docker" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *DockerProvider) Trust() config.TrustLevel { return config.TrustNetwork }
+
 func (p *DockerProvider) Start(ctx context.Context) (<-chan Event, error) {
 	ch := make(chan Event, 32)
 	go p.loop(ctx, ch)

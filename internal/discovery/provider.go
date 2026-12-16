@@ -23,6 +23,13 @@ type Event struct {
 	Server config.ServerConfig
 }
 
+// Trusted is implemented by providers that report the trust level of the servers they
+// find. The cell stamps this level on every event from the provider, so a discovered or
+// registered server can never claim a higher level itself.
+type Trusted interface {
+	Trust() config.TrustLevel
+}
+
 // Provider is the Phase 2/4 auto-discovery sensory organ interface.
 // Implementations watch external sources (config files, plugin folders, Docker daemon,
 // mDNS peers) and stream Events into the Cell orchestrator.
@@ -42,6 +49,9 @@ func NewStaticProvider(servers []config.ServerConfig) *StaticProvider {
 }
 
 func (p *StaticProvider) Name() string { return "static" }
+
+// Trust reports the trust level of servers this provider finds.
+func (p *StaticProvider) Trust() config.TrustLevel { return config.TrustOperator }
 
 func (p *StaticProvider) Start(ctx context.Context) (<-chan Event, error) {
 	ch := make(chan Event, len(p.Servers))

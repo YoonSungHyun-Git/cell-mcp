@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -87,7 +88,17 @@ type StoreConfig struct {
 	SpillDir       string
 	DefaultTTL     time.Duration
 	ReapInterval   time.Duration // Optional background TTL cleanup interval (call Close() to stop)
+	// MaxResolveBytes caps the bytes one ResolveArguments call may materialize from handles
+	// (default 64 MiB), so repeating a large handle cannot multiply memory use.
+	MaxResolveBytes int64
 }
+
+// ErrBlobTooLarge is returned when a single payload exceeds the budget of the tier it would
+// be stored in (MaxMemoryBytes for RAM, MaxDiskBytes for disk spill).
+var ErrBlobTooLarge = errors.New("payload exceeds the data plane storage limit")
+
+// ErrStoreClosed is returned by Put calls that race with Close.
+var ErrStoreClosed = errors.New("data plane store is closed")
 
 // Store is a thread-safe, memory- and disk-bounded LRU + TTL store with automatic spill-to-disk
 // for very large payloads.
@@ -111,6 +122,14 @@ type storeCore struct {
 	diskBlobs     int
 	spillDir      string
 	ownsSpill     bool
+	closed        bool
+
+	// pendingRemovals collects spill files of blobs removed while mu is held. They are
+	// deleted by unlock after mu is released, so no file system call runs under mu.
+	pendingRemovals []string
+
+	// dirMu serializes creation of the spill directory. It is never held together with mu.
+	dirMu sync.Mutex
 
 	closeOnce sync.Once
 	closeCh   chan struct{}
@@ -140,6 +159,9 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = 30 * time.Minute
 	}
+	if cfg.MaxResolveBytes <= 0 {
+		cfg.MaxResolveBytes = 64 << 20 // 64 MiB
+	}
 	s := &Store{storeCore: &storeCore{
 		cfg:      cfg,
 		items:    make(map[string]*list.Element),
@@ -166,7 +188,7 @@ func (s *Store) reapLoop(interval time.Duration) {
 		case now := <-ticker.C:
 			s.mu.Lock()
 			s.evictExpiredLocked(now)
-			s.mu.Unlock()
+			s.unlock()
 		}
 	}
 }
@@ -188,15 +210,32 @@ func (s *Store) Enabled() bool { return s.cfg.Enabled }
 // ThresholdBytes returns the payload size threshold above which outputs spill to handles.
 func (s *Store) ThresholdBytes() int { return s.cfg.ThresholdBytes }
 
+// MaxResolveBytes returns the per-call cap on bytes materialized from handles.
+func (s *Store) MaxResolveBytes() int64 { return s.cfg.MaxResolveBytes }
+
+// unlock releases mu and then deletes spill files of blobs removed while it was held.
+func (s *storeCore) unlock() {
+	paths := s.pendingRemovals
+	s.pendingRemovals = nil
+	s.mu.Unlock()
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+}
+
 // Put stores raw text/JSON bytes, profiles their structure, enforces LRU memory budget, and returns the Blob.
-func (s *Store) Put(sourceTool string, raw []byte, mimeType string) *Blob {
-	blob, _ := s.PutWithProfile(sourceTool, raw, mimeType)
-	return blob
+// It returns ErrBlobTooLarge when raw does not fit the budget of its storage tier.
+func (s *Store) Put(sourceTool string, raw []byte, mimeType string) (*Blob, error) {
+	blob, _, err := s.PutWithProfile(sourceTool, raw, mimeType)
+	return blob, err
 }
 
 // PutWithProfile stores raw bytes and returns both the stored Blob and its computed Profile
 // so callers do not have to parse/profile large payloads twice.
-func (s *Store) PutWithProfile(sourceTool string, raw []byte, mimeType string) (*Blob, Profile) {
+func (s *Store) PutWithProfile(sourceTool string, raw []byte, mimeType string) (*Blob, Profile, error) {
+	if err := s.checkFits(len(raw)); err != nil {
+		return nil, Profile{}, err
+	}
 	prof := ProfilePayload(raw)
 	if mimeType == "" {
 		switch prof.Format {
@@ -208,12 +247,19 @@ func (s *Store) PutWithProfile(sourceTool string, raw []byte, mimeType string) (
 			mimeType = "text/plain"
 		}
 	}
-	return s.storePayload(sourceTool, raw, mimeType, prof), prof
+	blob, err := s.storePayload(sourceTool, raw, mimeType, prof)
+	if err != nil {
+		return nil, Profile{}, err
+	}
+	return blob, prof, nil
 }
 
 // PutBinary stores raw binary/image bytes (skipping JSON/CSV text profiling) and returns
 // both the Blob and a compact binary Profile.
-func (s *Store) PutBinary(sourceTool string, raw []byte, mimeType string) (*Blob, Profile) {
+func (s *Store) PutBinary(sourceTool string, raw []byte, mimeType string) (*Blob, Profile, error) {
+	if err := s.checkFits(len(raw)); err != nil {
+		return nil, Profile{}, err
+	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
@@ -227,14 +273,41 @@ func (s *Store) PutBinary(sourceTool string, raw []byte, mimeType string) (*Blob
 		Summary: fmt.Sprintf("Binary payload (%s, %d bytes)", mimeType, len(raw)),
 		Preview: "base64:" + base64.StdEncoding.EncodeToString(previewBytes) + "...",
 	}
-	return s.storePayload(sourceTool, raw, mimeType, prof), prof
+	blob, err := s.storePayload(sourceTool, raw, mimeType, prof)
+	if err != nil {
+		return nil, Profile{}, err
+	}
+	return blob, prof, nil
 }
 
-func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, prof Profile) *Blob {
+// spillsToDisk reports whether a payload of size bytes is stored in the disk tier.
+func (s *Store) spillsToDisk(size int) bool {
+	return s.cfg.DiskSpillBytes > 0 && size >= s.cfg.DiskSpillBytes
+}
+
+// checkFits rejects a payload larger than the budget of the tier it would be stored in,
+// before any profiling or copying work is done.
+func (s *Store) checkFits(size int) error {
+	if s.spillsToDisk(size) {
+		if s.cfg.MaxDiskBytes > 0 && int64(size) > s.cfg.MaxDiskBytes {
+			return fmt.Errorf("%w: %d bytes > max_disk %d bytes", ErrBlobTooLarge, size, s.cfg.MaxDiskBytes)
+		}
+		return nil
+	}
+	if int64(size) > s.cfg.MaxMemoryBytes {
+		return fmt.Errorf("%w: %d bytes > max_memory %d bytes", ErrBlobTooLarge, size, s.cfg.MaxMemoryBytes)
+	}
+	return nil
+}
+
+func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, prof Profile) (*Blob, error) {
 	sum := sha256.Sum256(raw)
 	now := time.Now()
 
+	id := generateRefID()
 	blob := &Blob{
+		ID:         id,
+		URI:        RefPrefix + id,
 		SourceTool: sourceTool,
 		Owner:      s.owner,
 		Format:     prof.Format,
@@ -246,61 +319,108 @@ func (s *Store) storePayload(sourceTool string, raw []byte, mimeType string, pro
 		ExpiresAt:  now.Add(s.cfg.DefaultTTL),
 	}
 
-	s.mu.Lock()
-	s.evictExpiredLocked(now)
-
-	id := generateRefID()
-	for _, taken := s.items[id]; taken; _, taken = s.items[id] {
-		id = generateRefID()
-	}
-	blob.ID = id
-	blob.URI = RefPrefix + id
-
-	spilledToDisk := false
-	if s.cfg.DiskSpillBytes > 0 && len(raw) >= s.cfg.DiskSpillBytes {
-		if path, err := s.writeSpillFileLocked(id, raw); err == nil {
+	// File I/O happens before taking mu, so a slow disk never blocks Get, Stats or the reaper.
+	if s.spillsToDisk(len(raw)) {
+		if path, err := s.writeSpillFile(id, raw); err == nil {
 			blob.OnDisk = true
 			blob.DiskPath = path
-			s.diskBlobs++
-			s.usedDiskBytes += int64(blob.SizeBytes)
-			spilledToDisk = true
+		} else if int64(len(raw)) > s.cfg.MaxMemoryBytes {
+			// The disk write failed and the payload does not fit the memory tier either.
+			return nil, fmt.Errorf("%w: spill to disk failed (%v) and %d bytes > max_memory %d bytes",
+				ErrBlobTooLarge, err, len(raw), s.cfg.MaxMemoryBytes)
 		}
 	}
-	if !spilledToDisk {
+	if !blob.OnDisk {
 		copied := make([]byte, len(raw))
 		copy(copied, raw)
 		blob.Data = copied
-		s.usedBytes += int64(blob.SizeBytes)
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		if blob.DiskPath != "" {
+			s.pendingRemovals = append(s.pendingRemovals, blob.DiskPath)
+		}
+		s.unlock()
+		return nil, ErrStoreClosed
+	}
+	if _, taken := s.items[id]; taken {
+		// 128-bit random IDs do not collide in practice; refuse rather than overwrite.
+		if blob.DiskPath != "" {
+			s.pendingRemovals = append(s.pendingRemovals, blob.DiskPath)
+		}
+		s.unlock()
+		return nil, fmt.Errorf("data plane handle id collision")
+	}
+	s.evictExpiredLocked(now)
+	if blob.OnDisk {
+		s.diskBlobs++
+		s.usedDiskBytes += int64(blob.SizeBytes)
+	} else {
+		s.usedBytes += int64(blob.SizeBytes)
+	}
 	elem := s.lru.PushFront(blob)
 	s.items[id] = elem
 	s.evictToBudgetLocked()
-	s.mu.Unlock()
+	s.unlock()
 
 	s.totalStored.Add(1)
 	s.totalSpilled.Add(uint64(len(raw)))
-	return blob
+	return blob, nil
 }
 
-func (s *Store) writeSpillFileLocked(id string, raw []byte) (string, error) {
-	if s.spillDir == "" {
-		dir, err := os.MkdirTemp("", "cell-mcp-blobs-*")
-		if err != nil {
-			return "", err
-		}
-		s.spillDir = dir
-		s.ownsSpill = true
-	} else {
-		if err := os.MkdirAll(s.spillDir, 0o700); err != nil {
-			return "", err
-		}
+// testHookBeforeSpillWrite, when set by a test, runs before a spill file is written.
+var testHookBeforeSpillWrite func()
+
+// writeSpillFile writes raw to a new file in the spill directory without holding mu.
+func (s *Store) writeSpillFile(id string, raw []byte) (string, error) {
+	dir, err := s.ensureSpillDir()
+	if err != nil {
+		return "", err
 	}
-	path := filepath.Join(s.spillDir, id+".blob")
+	if testHookBeforeSpillWrite != nil {
+		testHookBeforeSpillWrite()
+	}
+	path := filepath.Join(dir, id+".blob")
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		_ = os.Remove(path)
 		return "", err
 	}
 	return path, nil
+}
+
+// ensureSpillDir returns the spill directory, creating it on first use.
+func (s *Store) ensureSpillDir() (string, error) {
+	s.dirMu.Lock()
+	defer s.dirMu.Unlock()
+
+	s.mu.Lock()
+	dir, closed := s.spillDir, s.closed
+	s.mu.Unlock()
+	if closed {
+		return "", ErrStoreClosed
+	}
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+
+	created, err := os.MkdirTemp("", "cell-mcp-blobs-*")
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = os.RemoveAll(created)
+		return "", ErrStoreClosed
+	}
+	s.spillDir = created
+	s.ownsSpill = true
+	s.mu.Unlock()
+	return created, nil
 }
 
 // Get retrieves a non-expired Blob by ID (or full cell-ref:// URI) and updates LRU recency.
@@ -311,7 +431,7 @@ func (s *Store) Get(idOrURI string) (*Blob, bool) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	elem, ok := s.items[id]
 	if !ok {
@@ -334,7 +454,7 @@ func (s *Store) Get(idOrURI string) (*Blob, bool) {
 func (s *Store) Delete(idOrURI string) bool {
 	id := StripRefPrefix(idOrURI)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	elem, ok := s.items[id]
 	if !ok || elem.Value.(*Blob).Owner != s.owner {
 		return false
@@ -355,7 +475,11 @@ func (s *Store) Close() {
 		}
 	})
 
+	// Wait for an in-flight spill directory creation, then mark the store closed so
+	// later Put calls do not recreate it.
+	s.dirMu.Lock()
 	s.mu.Lock()
+	s.closed = true
 	for e := s.lru.Front(); e != nil; {
 		next := e.Next()
 		s.removeElementLocked(e)
@@ -364,7 +488,8 @@ func (s *Store) Close() {
 	dir := s.spillDir
 	owns := s.ownsSpill
 	s.ownsSpill = false
-	s.mu.Unlock()
+	s.unlock()
+	s.dirMu.Unlock()
 
 	if owns && dir != "" {
 		_ = os.RemoveAll(dir)
@@ -374,7 +499,7 @@ func (s *Store) Close() {
 // List returns metadata snapshots (without raw Data) of this view's live blobs, newest first.
 func (s *Store) List() []Blob {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	s.evictExpiredLocked(time.Now())
 	out := make([]Blob, 0, s.lru.Len())
@@ -437,7 +562,7 @@ func (s *Store) Stats() Stats {
 	used := s.usedBytes
 	usedDisk := s.usedDiskBytes
 	disk := s.diskBlobs
-	s.mu.Unlock()
+	s.unlock()
 
 	return Stats{
 		Enabled:                s.cfg.Enabled,
@@ -492,11 +617,11 @@ func (s *Store) ViewStats() ViewStats {
 			st.UsedBytes += int64(b.SizeBytes)
 		}
 	}
-	s.mu.Unlock()
+	s.unlock()
 	return st
 }
 
-func (s *Store) evictExpiredLocked(now time.Time) {
+func (s *storeCore) evictExpiredLocked(now time.Time) {
 	for e := s.lru.Back(); e != nil; {
 		prev := e.Prev()
 		b := e.Value.(*Blob)
@@ -507,7 +632,7 @@ func (s *Store) evictExpiredLocked(now time.Time) {
 	}
 }
 
-func (s *Store) evictToBudgetLocked() {
+func (s *storeCore) evictToBudgetLocked() {
 	newest := s.lru.Front()
 	for s.usedBytes > s.cfg.MaxMemoryBytes {
 		victim := s.findOldestByTierLocked(false, newest)
@@ -527,7 +652,7 @@ func (s *Store) evictToBudgetLocked() {
 	}
 }
 
-func (s *Store) findOldestByTierLocked(onDisk bool, exclude *list.Element) *list.Element {
+func (s *storeCore) findOldestByTierLocked(onDisk bool, exclude *list.Element) *list.Element {
 	for e := s.lru.Back(); e != nil; e = e.Prev() {
 		if e == exclude {
 			continue
@@ -539,12 +664,14 @@ func (s *Store) findOldestByTierLocked(onDisk bool, exclude *list.Element) *list
 	return nil
 }
 
-func (s *Store) removeElementLocked(e *list.Element) {
+// removeElementLocked unlinks e. A spilled file is queued in pendingRemovals and deleted
+// by unlock once mu is released.
+func (s *storeCore) removeElementLocked(e *list.Element) {
 	b := e.Value.(*Blob)
 	delete(s.items, b.ID)
 	if b.OnDisk {
 		if b.DiskPath != "" {
-			_ = os.Remove(b.DiskPath)
+			s.pendingRemovals = append(s.pendingRemovals, b.DiskPath)
 		}
 		s.diskBlobs--
 		if s.diskBlobs < 0 {

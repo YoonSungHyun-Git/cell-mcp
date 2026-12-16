@@ -26,6 +26,13 @@ func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
+// testDebounce replaces the 200-250ms production fsnotify debounce in tests. It stays long
+// enough to coalesce the several events one os.WriteFile produces on every platform.
+const testDebounce = 50 * time.Millisecond
+
+// quietWindow is how long a test waits, beyond the debounce, to assert that NO event follows.
+const quietWindow = 250 * time.Millisecond
+
 func waitEvent(t *testing.T, ch <-chan discovery.Event, timeout time.Duration) discovery.Event {
 	t.Helper()
 	select {
@@ -81,6 +88,7 @@ servers:
 	}
 
 	p := discovery.NewFileWatchProvider(cfgPath, quietLogger())
+	p.SetDebounceForTest(testDebounce)
 	ch, err := p.Start(ctx)
 	if err != nil {
 		t.Fatalf("FileWatchProvider.Start: %v", err)
@@ -100,7 +108,7 @@ servers:
 	select {
 	case ev := <-ch:
 		t.Fatalf("expected invalid YAML to emit no events, got %+v", ev)
-	case <-time.After(450 * time.Millisecond):
+	case <-time.After(testDebounce + quietWindow):
 	}
 
 	// Now update config: keep alpha unchanged, remove beta, add gamma, and update? Let's update alpha URL + remove beta + add gamma.
@@ -133,6 +141,7 @@ func TestPluginDirProviderManifestAndBinary(t *testing.T) {
 
 	pluginDir := t.TempDir()
 	p := discovery.NewPluginDirProvider([]string{pluginDir}, quietLogger())
+	p.SetDebounceForTest(testDebounce)
 	ch, err := p.Start(ctx)
 	if err != nil {
 		t.Fatalf("PluginDirProvider.Start: %v", err)
@@ -299,6 +308,7 @@ func TestPortScanProviderDetectsMCPAndPeerCells(t *testing.T) {
 		ScanInterval: 150 * time.Millisecond,
 		ProbeTimeout: 1 * time.Second,
 	}, "cell-self-01", "", quietLogger())
+	p.SetMinFastIntervalForTest(50 * time.Millisecond)
 
 	ch, err := p.Start(ctx)
 	if err != nil {
