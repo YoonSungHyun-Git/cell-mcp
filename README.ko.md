@@ -51,6 +51,8 @@ cell-mcp는 MCP 클라이언트와 찾아낸 모든 MCP 서버 사이에 놓입�
 - Bearer 토큰은 현재 탭의 `sessionStorage`에만 보관합니다. **Connect a client**는 `/mcp`, `/sse`, 등록 URL을 보여 줍니다.
 - `POST /api/v1/servers/{name}/retry`는 재연결을 기다리는 서버의 남은 백오프를 건너뜁니다(`202`, 기다리는 중이 아니면 `409`). 다른 제어 엔드포인트와 같은 규칙을 따릅니다. `/status`는 기다리는 서버에 `next_retry_at`, TTL로 등록된 서버에 `lease_ends_at`, 게이트웨이 `tools/list` 크기인 `client_tools`, 그리고 `access` 항목(바인드 주소, 토큰 필요 여부, 허용된 Origin·Host, 정책 규칙, 정책으로 숨겨진 도구 수)을 보여 줍니다. 토큰 값 자체는 포함하지 않습니다.
 - `GET /api/v1/events[?window=<초>&limit=<개수>]`는 최근 활동 이벤트를 최신순으로 돌려줍니다. 메모리에 최근 500개만 보관하며 재시작하면 초기화됩니다.
+- `GET /api/v1/errors[?server=<이름>&tool=<이름>&limit=<개수>]`는 실패한 도구 호출을 전체 오류 내용(건당 최대 8KB)과 함께 최신순으로 돌려줍니다. 메모리에 최근 200개만 보관하며 호출 인자는 저장하지 않습니다.
+- `GET /api/v1/tools`는 `q`가 비어 있으면 모든 도구를 돌려줍니다(`limit` 최대 5000). `name=<도구>`는 한 도구만, `schema=0`은 입력 스키마 없이 돌려줍니다.
 - `/status`에는 응답시간 히스토그램, 고정 버킷으로 추정한 p50/p95/p99, 서버별 합계가 포함됩니다. `GET /api/v1/metrics/history[?window=<초>]`는 10초 간격 샘플을 최대 1시간 분량 돌려줍니다. 샘플은 메모리에만 있어 재시작하면 초기화됩니다. 둘 다 다른 API와 같은 Bearer 토큰을 씁니다.
 
 ### 3. 컨텍스트 최적화, 접근 제어 & 장애 격리

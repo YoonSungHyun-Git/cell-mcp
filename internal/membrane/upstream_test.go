@@ -43,7 +43,7 @@ func newTestHandler(t *testing.T, cfg config.UpstreamConfig, calls *stubCalls) h
 			calls.unregistered++
 			return nil
 		},
-		SearchToolsFunc: func(context.Context, string, int) any { return map[string]any{"tools": []any{}} },
+		SearchToolsFunc: func(context.Context, ToolQuery) any { return map[string]any{"tools": []any{}} },
 		CallToolFunc: func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error) {
 			calls.called++
 			return &mcp.CallToolResult{}, nil

@@ -143,6 +143,39 @@ type toolMetrics struct {
 	maxNs       int64
 	hist        latencyHistogram
 	byTool      map[string]*toolMetricEntry
+	// recent keeps the newest failed calls, oldest first, with more of the message than
+	// last_error so the dashboard can show and parse the whole error.
+	recent []ErrorRecord
+}
+
+const (
+	maxRecentErrors     = 200
+	maxErrorDetailBytes = 8 << 10
+	maxLastErrorBytes   = 300
+)
+
+// ErrorRecord is one failed tool call, kept for GET /api/v1/errors.
+type ErrorRecord struct {
+	TS        time.Time `json:"ts"`
+	Tool      string    `json:"tool"`
+	Server    string    `json:"server"`
+	Message   string    `json:"message"`
+	LatencyMs float64   `json:"latency_ms"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
+// ErrorsSnapshot is the payload of GET /api/v1/errors.
+type ErrorsSnapshot struct {
+	Capacity int           `json:"capacity"`
+	Errors   []ErrorRecord `json:"errors"` // newest first
+}
+
+// clipUTF8 shortens s to at most n bytes without splitting a UTF-8 character.
+func clipUTF8(s string, n int) (string, bool) {
+	if len(s) <= n {
+		return s, false
+	}
+	return strings.ToValidUTF8(s[:n], ""), true
 }
 
 // metricTotals is a cheap cumulative view used by the history sampler.
@@ -177,6 +210,7 @@ func (m *toolMetrics) Record(toolName string, dur time.Duration, errMsg string) 
 	if durNs < 0 {
 		durNs = 0
 	}
+	calledName := toolName
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -208,12 +242,42 @@ func (m *toolMetrics) Record(toolName string, dur time.Duration, errMsg string) 
 	if errMsg != "" {
 		m.totalErrors++
 		e.errors++
-		if len(errMsg) > 300 {
-			errMsg = errMsg[:300] + "..."
+		detail, cut := clipUTF8(errMsg, maxErrorDetailBytes)
+		m.recent = append(m.recent, ErrorRecord{
+			TS: now, Tool: calledName, Server: metricServerName(calledName), Message: detail,
+			LatencyMs: round2(float64(durNs) / float64(time.Millisecond)), Truncated: cut,
+		})
+		if len(m.recent) > maxRecentErrors {
+			m.recent = slices.Delete(m.recent, 0, len(m.recent)-maxRecentErrors)
+		}
+		if short, cut := clipUTF8(errMsg, maxLastErrorBytes); cut {
+			errMsg = short + "..."
 		}
 		e.lastError = errMsg
 		e.lastErrorAt = now
 	}
+}
+
+// RecentErrors returns kept failed calls, newest first, optionally only those of one
+// server or one tool, at most limit (0 = all kept).
+func (m *toolMetrics) RecentErrors(server, tool string, limit int) ErrorsSnapshot {
+	out := ErrorsSnapshot{Capacity: maxRecentErrors, Errors: []ErrorRecord{}}
+	if m == nil {
+		return out
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := len(m.recent) - 1; i >= 0; i-- {
+		r := m.recent[i]
+		if (server != "" && r.Server != server) || (tool != "" && r.Tool != tool) {
+			continue
+		}
+		out.Errors = append(out.Errors, r)
+		if limit > 0 && len(out.Errors) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 // evictOldestLocked drops the tool entry that was called least recently, so a new tool
@@ -253,6 +317,7 @@ func (m *toolMetrics) RemoveServer(server string) {
 			delete(m.byTool, name)
 		}
 	}
+	m.recent = slices.DeleteFunc(m.recent, func(r ErrorRecord) bool { return r.Server == server })
 }
 
 func (m *toolMetrics) totals() metricTotals {

@@ -23,6 +23,14 @@ import (
 // another (equally or more trusted) discovery source.
 var ErrConflict = errors.New("server name conflict")
 
+// ToolQuery selects tools for GET /api/v1/tools.
+type ToolQuery struct {
+	Query  string // free-text search; empty lists every tool
+	Name   string // exact qualified name; returns at most that tool
+	Limit  int
+	Schema bool // include each tool's input schema
+}
+
 // ErrUnavailable marks requests that could not be applied right now; clients should retry.
 var ErrUnavailable = errors.New("temporarily unavailable")
 
@@ -41,10 +49,12 @@ type UpstreamOptions struct {
 	UnregisterFunc  func(name string) error
 	RetryFunc       func(name string) error
 	EventsFunc      func(window time.Duration, limit int) any
-	SearchToolsFunc func(ctx context.Context, query string, limit int) any
-	CallToolFunc    func(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error)
-	OnListen        func(boundAddr string)
-	Logger          *slog.Logger
+	SearchToolsFunc func(ctx context.Context, q ToolQuery) any
+	// ErrorsFunc lists recent failed tool calls for GET /api/v1/errors.
+	ErrorsFunc   func(server, tool string, limit int) any
+	CallToolFunc func(ctx context.Context, qualifiedName string, args json.RawMessage) (*mcp.CallToolResult, error)
+	OnListen     func(boundAddr string)
+	Logger       *slog.Logger
 }
 
 // BuildUpstreamHTTPHandler constructs the HTTP mux serving the MCP endpoint
@@ -331,15 +341,43 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []any{}})
 			return
 		}
-		q := r.URL.Query().Get("q")
-		limit := 50
-		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		params := r.URL.Query()
+		tq := ToolQuery{Query: params.Get("q"), Name: params.Get("name"), Limit: 50, Schema: params.Get("schema") != "0"}
+		if rawLimit := params.Get("limit"); rawLimit != "" {
 			var parsed int
 			if _, err := fmt.Sscanf(rawLimit, "%d", &parsed); err == nil && parsed > 0 {
-				limit = parsed
+				tq.Limit = min(parsed, 5000)
 			}
 		}
-		_ = json.NewEncoder(w).Encode(opts.SearchToolsFunc(r.Context(), q, limit))
+		_ = json.NewEncoder(w).Encode(opts.SearchToolsFunc(r.Context(), tq))
+	})
+
+	// Recent failed tool calls with their full error text, for the dashboard drill-down.
+	mux.HandleFunc("/api/v1/errors", func(w http.ResponseWriter, r *http.Request) {
+		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		limit := 0
+		if raw := q.Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				http.Error(w, "limit must be a non-negative integer", http.StatusBadRequest)
+				return
+			}
+			limit = n
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if opts.ErrorsFunc == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"errors": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(opts.ErrorsFunc(q.Get("server"), q.Get("tool"), limit))
 	})
 
 	// Live Tool Execution API (for Dashboard testing & REST bridges).
