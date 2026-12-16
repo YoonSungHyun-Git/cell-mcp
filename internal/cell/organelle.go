@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
@@ -457,7 +458,7 @@ func (o *Organelle) monitorSession(ctx context.Context, session *mcp.ClientSessi
 			}
 		case <-ticker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, minDuration(o.healthCfg.CheckInterval, 5*time.Second))
-			err := session.Ping(pingCtx, nil)
+			err := pingErr(session.Ping(pingCtx, nil))
 			cancel()
 			if err != nil {
 				o.logger.Warn("health ping failed", "err", err)
@@ -645,6 +646,18 @@ func (o *Organelle) callTimeout() time.Duration {
 		return o.cfg.Timeout
 	}
 	return o.healthCfg.CallTimeout
+}
+
+// pingErr treats a "method not found" reply to ping as success. Some servers do not
+// implement the optional ping method, but answering the request at all shows the
+// connection and the server are alive; counting it as a failure made the circuit
+// breaker restart such servers every few health intervals.
+func pingErr(err error) error {
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeMethodNotFound {
+		return nil
+	}
+	return err
 }
 
 func minDuration(a, b time.Duration) time.Duration {
