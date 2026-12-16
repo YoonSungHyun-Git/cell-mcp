@@ -87,8 +87,9 @@ dl.endpoints dt { font-size: 12px; color: var(--text-2); margin-top: 6px; }
 dl.endpoints dd { margin: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 dl.endpoints code { font-size: 13px; overflow-wrap: anywhere; }
 
-.notice { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 26; display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 6px 6px 6px 16px; background: #FFF8EC; border: 1px solid #F0DDB8; border-radius: 8px; color: var(--warn-text); box-shadow: 0 6px 24px rgba(28, 28, 26, 0.14); }
-@media (max-width: 640px) { .notice { top: auto; bottom: 12px; left: 12px; right: 12px; transform: none; justify-content: space-between; } }
+/* Same corner as the attention panel: floating notices always appear bottom right. */
+.notice { position: fixed; right: 20px; bottom: 20px; z-index: 26; display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 6px 6px 6px 16px; background: #FFF8EC; border: 1px solid #F0DDB8; border-radius: 8px; color: var(--warn-text); box-shadow: 0 6px 24px rgba(28, 28, 26, 0.14); }
+@media (max-width: 640px) { .notice { bottom: 12px; left: 12px; right: 12px; justify-content: space-between; } }
 
 /* Layout */
 .view { display: flex; flex-direction: column; gap: 20px; padding-top: 24px; padding-bottom: 56px; }

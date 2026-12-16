@@ -200,7 +200,9 @@ async function api(url, opts = {}) {
   const tok = getToken();
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
   const r = await fetch(url, Object.assign({}, opts, { headers }));
-  if (r.status === 401) $('authNotice').classList.remove('hidden');
+  // While the token field is open the user is already answering the notice; showing it
+  // again on the next poll would only cover the page.
+  if (r.status === 401 && $('tokenPop').classList.contains('hidden')) $('authNotice').classList.remove('hidden');
   return r;
 }
 function postJSON(url, body) {
@@ -2100,7 +2102,10 @@ document.addEventListener('keydown', ev => {
 window.addEventListener('scroll', () => closeMenus(), { passive: true });
 
 $('btnConnect').addEventListener('click', () => togglePopover($('btnConnect'), $('connectPop')));
-$('btnToken').addEventListener('click', () => togglePopover($('btnToken'), $('tokenPop')));
+$('btnToken').addEventListener('click', () => {
+  togglePopover($('btnToken'), $('tokenPop'));
+  if (!$('tokenPop').classList.contains('hidden')) $('authNotice').classList.add('hidden');
+});
 $('btnSaveToken').addEventListener('click', () => {
   const tok = $('authInput').value.trim();
   if (tok) sessionStorage.setItem('cell_mcp_token', tok); else sessionStorage.removeItem('cell_mcp_token');
@@ -2150,6 +2155,7 @@ $('rToggleJson').addEventListener('click', toggleJson);
 $('attToggle').addEventListener('click', toggleAttention);
 $('authFix').addEventListener('click', ev => {
   ev.stopPropagation(); // the document handler would close the popover again
+  $('authNotice').classList.add('hidden');
   window.scrollTo(0, 0);
   const pop = $('tokenPop');
   if (pop.classList.contains('hidden')) togglePopover($('btnToken'), pop);
