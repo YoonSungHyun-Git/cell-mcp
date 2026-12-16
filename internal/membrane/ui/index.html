@@ -172,7 +172,8 @@
     <div class="table-scroll"><table class="t" data-servers-table="servers"></table></div>
   </section>
 
-  <section class="panel hidden" id="srvDetail" aria-labelledby="sdName">
+  <div class="detail hidden" id="srvDetail">
+  <section class="panel" aria-labelledby="sdName">
     <div class="panel-head">
       <div class="sd-title">
         <div class="muted small" id="sdMeta"></div>
@@ -192,11 +193,17 @@
         <ol class="err-list" id="sdErrors"></ol>
       </div>
     </div>
-    <div class="sub-head sub-head-line"><h3 class="h3">Tools <span class="muted h-sub" id="sdToolsSub"></span></h3></div>
+  </section>
+  <section class="panel" aria-labelledby="sdToolsTitle">
+    <div class="panel-head"><h2 id="sdToolsTitle">Tools on this server <span class="muted h-sub" id="sdToolsSub"></span></h2></div>
     <div class="table-scroll"><table class="t" id="sdTools"></table></div>
-    <div class="sub-head sub-head-line"><h3 class="h3">Activity <span class="muted h-sub">last hour</span></h3></div>
+    <div class="panel-foot" id="sdToolsFoot"></div>
+  </section>
+  <section class="panel" aria-labelledby="sdEventsTitle">
+    <div class="panel-head"><h2 id="sdEventsTitle">Activity on this server <span class="muted h-sub">last hour</span></h2></div>
     <ol class="activity" id="sdEvents"></ol>
   </section>
+  </div>
 </main>
 
 <!-- Tools -->
@@ -224,15 +231,25 @@
     </div>
   </section>
 
-  <section class="panel" aria-labelledby="metTitle">
+  <nav class="subtabs" aria-label="Tools pages">
+    <a href="#tools" data-subtab="metrics">Metrics <span class="cnt" id="stMetrics"></span></a>
+    <a href="#tools/catalog" data-subtab="catalog">Catalog <span class="cnt" id="stCatalog"></span></a>
+  </nav>
+
+  <section class="panel" data-tools-view="metrics" aria-labelledby="metTitle">
     <div class="panel-head">
       <h2 id="metTitle">Tool metrics <span class="muted h-sub">since start · most errors first</span></h2>
-      <div class="head-actions" id="metFilter"></div>
+      <div class="head-actions">
+        <label class="sr-only" for="metQuery">Filter by tool name</label>
+        <input id="metQuery" class="search" type="search" autocomplete="off" placeholder="Filter by tool name" />
+        <div class="head-actions" id="metFilter"></div>
+      </div>
     </div>
     <div class="table-scroll"><table class="t" id="metricsTable"></table></div>
+    <div class="panel-foot pager" id="metPager"></div>
   </section>
 
-  <section class="panel" aria-labelledby="catTitle">
+  <section class="panel hidden" data-tools-view="catalog" aria-labelledby="catTitle">
     <div class="panel-head">
       <h2 id="catTitle">Tool catalog <span class="muted h-sub" id="catSub"></span></h2>
       <div class="head-actions">

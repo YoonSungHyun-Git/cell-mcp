@@ -30,7 +30,10 @@ const ui = {
   tools: [],
   toolsTotal: undefined,
   toolGroup: 'all',
+  pendingPick: '',
   metricsFailing: false,
+  metricsPage: 0,
+  toolsView: 'metrics',
   selServer: '',
   srvErrors: { key: '', list: [] },
   errDlg: { opts: {}, records: [], idx: 0, view: 'parsed', loading: false },
@@ -526,7 +529,14 @@ function renderSlowest() {
   if (!items.length) { list.appendChild(h('p', 'muted small', 'No tool calls recorded yet.')); return; }
   const max = Math.max(...items.map(i => i.v), 1);
   items.forEach(i => {
-    const row = h('div', 'slow-item');
+    // A row opens that tool in the Tools tab: its stats, last error and inputs.
+    const row = SPECIAL[i.name] ? h('div', 'slow-item') : h('button', 'slow-item as-btn');
+    if (!SPECIAL[i.name]) {
+      row.type = 'button';
+      row.dataset.act = 'pick-tool';
+      row.dataset.tool = i.name;
+      row.setAttribute('aria-label', 'Open ' + i.name + ', p95 ' + Charts.ms(i.v));
+    }
     const name = h('span', 'slow-name', i.name);
     name.title = i.name;
     row.appendChild(name);
@@ -973,6 +983,7 @@ async function refreshTools() {
     ui.toolsTotal = ui.status ? ui.status.total_tools : ui.tools.length;
     ui.memo.toolList = ui.memo.catGroups = null;
     if (ui.status) renderAll();
+    if (ui.pendingPick) { const name = ui.pendingPick; ui.pendingPick = ''; pickTool(name); }
   } catch (e) { /* ignore */ }
 }
 function shortToolName(t) {
@@ -1051,6 +1062,8 @@ function renderToolsHeader() {
   const servers = (s.organelles || []).filter(o => o.tool_count > 0).length;
   const used = ((s.metrics || {}).tools || []).filter(t => t.calls > 0 && !SPECIAL[t.tool]).length;
   const hidden = (s.access || {}).hidden_by_policy || 0;
+  $('stMetrics').textContent = used + ' called';
+  $('stCatalog').textContent = String(ui.tools.length || s.total_tools || 0);
   $('catSub').textContent = plural(ui.tools.length || s.total_tools || 0, 'tool') + ' from ' + plural(servers, 'server') + ' · ' + used + ' called'
     + (hidden ? ' · ' + hidden + ' hidden by policy' : '');
 }
@@ -1333,6 +1346,8 @@ function renderToolLatency() {
 
 // One row of tool metrics. Numbers line up under right-aligned headers; the last error
 // is one line and opens the drill-down.
+const METRIC_PAGE = 20;
+const SERVER_TOOL_ROWS = 10;
 const METRIC_COLS = [['Tool', ''], ['Calls', 'num'], ['Success', 'num'], ['p50', 'num'], ['p95', 'num'], ['Last error', 'err-cell']];
 function metricsHead(table, cols) {
   const thead = h('thead');
@@ -1378,10 +1393,18 @@ function renderMetricsTable() {
   const m = ui.status.metrics || {};
   let rows = (m.tools || []).slice();
   if (ui.metricsServer) rows = rows.filter(t => t.server === ui.metricsServer);
+  const q = $('metQuery').value.trim().toLowerCase();
+  if (q) rows = rows.filter(t => toolLabel(t.tool).toLowerCase().includes(q));
   const failingCount = rows.filter(t => t.errors > 0).length;
   if (ui.metricsFailing) rows = rows.filter(t => t.errors > 0);
   rows.sort((a, b) => b.errors - a.errors || b.calls - a.calls || a.tool.localeCompare(b.tool));
-  const sig = [ui.metricsServer, ui.metricsFailing, failingCount, rows.map(t => [t.tool, t.calls, t.errors, t.p50_latency_ms, t.p95_latency_ms, t.last_error_at])];
+  // One page at a time, so the table never runs on past the screen.
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / METRIC_PAGE));
+  ui.metricsPage = Math.max(0, Math.min(ui.metricsPage, pages - 1));
+  const start = ui.metricsPage * METRIC_PAGE;
+  rows = rows.slice(start, start + METRIC_PAGE);
+  const sig = [ui.metricsServer, ui.metricsFailing, q, ui.metricsPage, total, failingCount, rows.map(t => [t.tool, t.calls, t.errors, t.p50_latency_ms, t.p95_latency_ms, t.last_error_at])];
   if (!changed('metrics', sig)) return;
   const fbox = $('metFilter');
   fbox.replaceChildren();
@@ -1411,13 +1434,31 @@ function renderMetricsTable() {
   const tbody = h('tbody');
   if (!rows.length) {
     const tr = h('tr');
-    const td = h('td', 'empty', ui.metricsFailing ? 'No tool has failed.' : ui.metricsServer ? 'No calls recorded for this server.' : 'No tool calls recorded yet.');
+    const td = h('td', 'empty', q ? 'No called tool matches this filter.' : ui.metricsFailing ? 'No tool has failed.' : ui.metricsServer ? 'No calls recorded for this server.' : 'No tool calls recorded yet.');
     td.colSpan = METRIC_COLS.length;
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
   rows.forEach(t => tbody.appendChild(metricRow(t, true)));
   table.appendChild(tbody);
+  const pager = $('metPager');
+  pager.replaceChildren();
+  if (total > METRIC_PAGE) {
+    pager.appendChild(h('span', null, 'Showing ' + (start + 1) + '–' + (start + rows.length) + ' of ' + total));
+    const nav = h('div', 'pager-btns');
+    const btn = (label, dir, disabled) => {
+      const b = h('button', 'btn btn-small', label);
+      b.type = 'button';
+      b.dataset.act = 'met-page';
+      b.dataset.dir = String(dir);
+      b.disabled = disabled;
+      return b;
+    };
+    nav.appendChild(btn('Previous', -1, ui.metricsPage === 0));
+    nav.appendChild(h('span', null, 'Page ' + (ui.metricsPage + 1) + ' of ' + pages));
+    nav.appendChild(btn('Next', 1, ui.metricsPage >= pages - 1));
+    pager.appendChild(nav);
+  }
   tickCountdowns();
 }
 
@@ -1508,8 +1549,18 @@ function renderServerDetail(rows) {
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
-  tools.forEach(t => tbody.appendChild(metricRow(t, false)));
+  tools.slice(0, SERVER_TOOL_ROWS).forEach(t => tbody.appendChild(metricRow(t, false)));
   table.appendChild(tbody);
+  const foot = $('sdToolsFoot');
+  foot.replaceChildren();
+  if (tools.length > SERVER_TOOL_ROWS) {
+    foot.appendChild(document.createTextNode('Showing the ' + SERVER_TOOL_ROWS + ' with the most errors and calls, of ' + tools.length + ' · '));
+    const more = h('button', 'link-btn', 'See all in Tool metrics');
+    more.type = 'button';
+    more.dataset.act = 'met-server';
+    more.dataset.server = r.name;
+    foot.appendChild(more);
+  }
   $('sdToolsSub').textContent = tools.length + ' of ' + plural(r.tools, 'tool') + ' called since start';
   tickCountdowns();
 }
@@ -1711,8 +1762,13 @@ function tickCountdowns() {
 
 // ---------- tabs ----------
 function showTab() {
-  const tab = (location.hash || '#overview').slice(1);
+  const [tab, sub] = (location.hash || '#overview').slice(1).split('/');
   ui.tab = ['overview', 'servers', 'tools', 'dataplane'].includes(tab) ? tab : 'overview';
+  ui.toolsView = sub === 'catalog' ? 'catalog' : 'metrics';
+  document.querySelectorAll('[data-tools-view]').forEach(v => v.classList.toggle('hidden', v.dataset.toolsView !== ui.toolsView));
+  document.querySelectorAll('[data-subtab]').forEach(a => {
+    if (a.dataset.subtab === ui.toolsView) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
   document.querySelectorAll('[data-view]').forEach(v => v.classList.toggle('hidden', v.dataset.view !== ui.tab));
   document.querySelectorAll('[data-tab]').forEach(a => {
     if (a.dataset.tab === ui.tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -1828,16 +1884,25 @@ function selectServer(name) {
 // Jumps from a metrics row to the tool in the catalog, so it can be inspected or run.
 function pickTool(name) {
   const tool = ui.tools.find(t => t.name === name);
-  if (!tool) return;
+  if (!tool) {
+    // The catalog loads when the Tools tab first opens; pick the tool once it arrives.
+    if (!ui.tools.length) ui.pendingPick = name;
+    if (location.hash !== '#tools/catalog') location.hash = '#tools/catalog';
+    return;
+  }
   if (ui.toolGroup !== 'all' && ui.toolGroup !== tool.server) ui.toolGroup = tool.server;
   if (!toolMatches(tool, $('toolQuery').value.trim().toLowerCase())) $('toolQuery').value = '';
   ui.memo.catGroups = ui.memo.toolList = null;
-  if (location.hash !== '#tools') location.hash = '#tools';
+  if (location.hash !== '#tools/catalog') location.hash = '#tools/catalog';
   renderAll();
   selectTool(name);
-  $('catTitle').scrollIntoView({ block: 'start', behavior: 'smooth' });
-  const item = document.querySelector('#toolList [data-tool="' + CSS.escape(name) + '"]');
-  if (item) item.scrollIntoView({ block: 'nearest' });
+  // Scroll after the tab switch has laid out; a smooth scroll started earlier gets cut off.
+  setTimeout(() => {
+    $('catTitle').scrollIntoView({ block: 'start' });
+    const list = $('toolList');
+    const item = list.querySelector('[data-tool="' + CSS.escape(name) + '"]');
+    if (item) list.scrollTop = item.offsetTop - list.offsetTop - 40;
+  }, 80);
 }
 
 document.addEventListener('click', ev => {
@@ -1871,11 +1936,23 @@ document.addEventListener('click', ev => {
     detachServer(el.dataset.server);
   } else if (act === 'clear-metrics-filter') {
     ui.metricsServer = '';
+    ui.metricsPage = 0;
     ui.memo.metrics = null;
     renderAll();
   } else if (act === 'met-filter') {
     ui.metricsFailing = !!el.dataset.failing;
+    ui.metricsPage = 0;
     renderAll();
+  } else if (act === 'met-page') {
+    ui.metricsPage += Number(el.dataset.dir) || 0;
+    renderAll();
+    $('metTitle').scrollIntoView({ block: 'nearest' });
+  } else if (act === 'met-server') {
+    ui.metricsServer = el.dataset.server;
+    ui.metricsPage = 0;
+    ui.memo.metrics = null;
+    if (location.hash === '#tools') renderAll(); else location.hash = '#tools';
+    window.scrollTo(0, 0);
   } else if (act === 'select-server') {
     selectServer(el.dataset.server);
   } else if (act === 'pick-tool') {
@@ -1945,6 +2022,7 @@ document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click'
   setTimeout(() => { b.textContent = 'Copy'; }, 1500);
 }));
 $('toolQuery').addEventListener('input', () => renderToolList());
+$('metQuery').addEventListener('input', () => { ui.metricsPage = 0; renderMetricsTable(); });
 $('sdAllErrors').addEventListener('click', () => openErrors({ server: ui.selServer }));
 $('edClose').addEventListener('click', () => $('errDlg').close());
 $('errDlg').addEventListener('click', ev => { if (ev.target === $('errDlg')) $('errDlg').close(); });

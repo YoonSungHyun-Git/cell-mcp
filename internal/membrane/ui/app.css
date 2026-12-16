@@ -317,7 +317,10 @@ dl.kv code { font-size: 13px; }
 .err-when { flex: none; font-size: 12px; color: var(--text-2); margin-left: auto; padding-left: 8px; }
 .sub-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px 0; min-height: 44px; }
 .sub-head .h3 { margin: 0; }
-.sub-head-line { border-top: 1px solid var(--line); padding-bottom: 10px; }
+.detail { display: flex; flex-direction: column; gap: 20px; }
+.slow-item.as-btn { width: 100%; border: none; background: none; padding: 4px 6px; margin: -4px -6px; box-sizing: content-box; border-radius: 6px; cursor: pointer; text-align: left; font: inherit; color: inherit; }
+.slow-item.as-btn:hover { background: var(--panel-sub); }
+.slow-item.as-btn:hover .slow-name { color: var(--link); text-decoration: underline; }
 
 /* Server detail */
 .sd-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -368,7 +371,15 @@ dl.kv pre { max-height: 120px; margin-top: 4px; }
 .cat-groups button:hover { background: var(--panel-sub); }
 .cat-groups button[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: #FFFFFF; }
 .cat-groups .cnt { font-variant-numeric: tabular-nums; opacity: 0.75; }
-.catalog { display: grid; grid-template-columns: 360px minmax(0, 1fr); height: 640px; border-top: 1px solid var(--line); }
+.catalog { display: grid; grid-template-columns: 360px minmax(0, 1fr); height: max(520px, calc(100vh - 330px)); border-top: 1px solid var(--line); }
+/* Tools sub-pages: Metrics and Catalog each get the whole page */
+.subtabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); margin-bottom: -8px; }
+.subtabs a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; color: var(--text-2); text-decoration: none; font-weight: 500; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.subtabs a:hover { color: var(--text); }
+.subtabs a[aria-current="page"] { color: var(--text); border-bottom-color: var(--accent); }
+.subtabs .cnt { font-size: 12px; font-weight: 400; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.pager-btns { display: flex; align-items: center; gap: 10px; }
 .catalog > .tool-list { border-right: 1px solid var(--line); }
 .catalog > .runner { overflow-y: auto; min-width: 0; }
 .tool-list .tl-group { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; gap: 8px; padding: 8px 16px; background: var(--panel-sub); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--text-2); }
