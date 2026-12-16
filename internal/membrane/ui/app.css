@@ -303,6 +303,12 @@ pre { margin: 0; padding: 12px; background: var(--panel-sub); border: 1px solid 
 .activity li { display: grid; grid-template-columns: 56px 92px minmax(0, 1fr); gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); align-items: baseline; }
 .activity li:last-child { border-bottom: none; }
 .activity li.act-li { display: block; padding: 0; }
+/* The empty message spans the row instead of sitting in the 56px time column. */
+.activity li.act-empty { display: block; }
+/* Activity takes the height of the Mesh and Access column beside it and scrolls inside.
+   height: 0 keeps the list from setting the row height; flex then gives it the rest. */
+.act-panel { min-height: 320px; }
+.act-panel > .activity { flex: 1 1 auto; height: 0; overflow-y: auto; }
 .act-btn { display: grid; grid-template-columns: 56px 92px minmax(0, 1fr); gap: 12px; align-items: baseline; width: 100%; padding: 10px 16px; border: none; background: none; text-align: left; font: inherit; color: inherit; cursor: pointer; }
 .act-btn:hover { background: var(--panel-sub); }
 .act-btn:hover .act-text { text-decoration: underline; text-decoration-color: var(--control); }
