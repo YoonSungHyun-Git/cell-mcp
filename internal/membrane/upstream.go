@@ -23,6 +23,9 @@ import (
 // another (equally or more trusted) discovery source.
 var ErrConflict = errors.New("server name conflict")
 
+// ErrUnavailable marks requests that could not be applied right now; clients should retry.
+var ErrUnavailable = errors.New("temporarily unavailable")
+
 // ErrNotWaiting marks retry requests for a server that is not waiting to reconnect.
 var ErrNotWaiting = errors.New("server is not waiting to reconnect")
 
@@ -235,8 +238,12 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 		ttl := time.Duration(req.TTLSeconds) * time.Second
 		if err := opts.RegisterFunc(req.ServerConfig, ttl); err != nil {
 			status := http.StatusBadRequest
-			if errors.Is(err, ErrConflict) {
+			switch {
+			case errors.Is(err, ErrConflict):
 				status = http.StatusConflict
+			case errors.Is(err, ErrUnavailable):
+				status = http.StatusServiceUnavailable
+				w.Header().Set("Retry-After", "1")
 			}
 			http.Error(w, err.Error(), status)
 			return
@@ -271,7 +278,12 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 			return
 		}
 		if err := opts.UnregisterFunc(name); err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
+			status := http.StatusNotFound
+			if errors.Is(err, ErrUnavailable) {
+				status = http.StatusServiceUnavailable
+				w.Header().Set("Retry-After", "1")
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

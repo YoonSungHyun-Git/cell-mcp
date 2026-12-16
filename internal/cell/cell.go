@@ -3,6 +3,7 @@ package cell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -132,6 +133,10 @@ type Cell struct {
 	pushProvider     *discovery.PushProvider
 	providers        []discovery.Provider
 	startedAt        time.Time
+
+	// nameLocks serializes attach and detach per server name (name -> *sync.Mutex), so two
+	// discovery sources racing on one name cannot both start an organelle for it.
+	nameLocks sync.Map
 
 	mu         sync.RWMutex
 	organelles map[string]*Organelle
@@ -435,14 +440,24 @@ func (c *Cell) RegisterServer(srv config.ServerConfig, ttl time.Duration) error 
 	if org := c.getOrganelle(srv.Name); org != nil && org.source != c.pushProvider.Name() {
 		return fmt.Errorf("%w: server name %q is already provided by source %q", membrane.ErrConflict, srv.Name, org.source)
 	}
-	return c.pushProvider.Register(srv, ttl)
+	if err := c.pushProvider.Register(srv, ttl); err != nil {
+		if errors.Is(err, discovery.ErrBusy) {
+			return fmt.Errorf("%w: %v", membrane.ErrUnavailable, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // UnregisterServer detaches a server previously registered via API (or any attached server by name).
 func (c *Cell) UnregisterServer(name string) error {
 	if c.pushProvider != nil {
-		if err := c.pushProvider.Unregister(name); err == nil {
+		err := c.pushProvider.Unregister(name)
+		switch {
+		case err == nil:
 			return nil
+		case errors.Is(err, discovery.ErrBusy):
+			return fmt.Errorf("%w: %v", membrane.ErrUnavailable, err)
 		}
 	}
 	return c.DetachServer(name)
@@ -586,6 +601,14 @@ func (c *Cell) AttachServer(srvCfg config.ServerConfig) error {
 	return c.attachServerWithSource(srvCfg, "manual")
 }
 
+// lockServerName takes the per-name attach/detach lock and returns its unlock function.
+func (c *Cell) lockServerName(name string) func() {
+	v, _ := c.nameLocks.LoadOrStore(name, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string) error {
 	if err := config.ValidateServerConfig(srvCfg); err != nil {
 		return err
@@ -593,6 +616,7 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 	if !srvCfg.IsEnabled() {
 		return nil
 	}
+	defer c.lockServerName(srvCfg.Name)()
 
 	c.mu.Lock()
 	runCtx := c.runCtx
@@ -673,6 +697,7 @@ func (c *Cell) DetachServer(name string) error {
 }
 
 func (c *Cell) detachServerWithSource(name, expectedSource string) error {
+	defer c.lockServerName(name)()
 	c.mu.Lock()
 	org, ok := c.organelles[name]
 	if ok && expectedSource != "" && org.source != expectedSource {
@@ -690,6 +715,9 @@ func (c *Cell) detachServerWithSource(name, expectedSource string) error {
 	}
 	org.Stop()
 	c.onOrganelleDisconnect(name)
+	// A detached server is gone for good: drop its per-tool metrics so long-running
+	// gateways do not fill the tracked-tool limit with servers that no longer exist.
+	c.metrics.RemoveServer(name)
 	c.logger.Info("detached downstream organelle", "server", name, "source", org.source)
 	if expectedSource == "" {
 		c.recordEvent(EventKindServer, name, "detached through the API")

@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -9,6 +10,10 @@ import (
 
 	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
 )
+
+// ErrBusy is returned when a registration change cannot be queued because the event
+// channel is full. The change is rolled back, so the caller can safely retry.
+var ErrBusy = errors.New("registration queue is full; retry shortly")
 
 // PushProvider allows any MCP server, sidecar, or user on the network to dynamically
 // register and heartbeat itself via HTTP (`POST /api/v1/register`, `DELETE /api/v1/register/{name}`).
@@ -68,25 +73,24 @@ func (p *PushProvider) Register(srv config.ServerConfig, ttl time.Duration) erro
 	}
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	prev, existed := p.entries[srv.Name]
-	p.entries[srv.Name] = pushEntry{server: srv, expiresAt: expires}
-	p.mu.Unlock()
-
+	if existed && prev.server.Equal(srv) {
+		// Heartbeat refresh only: no need to restart organelle.
+		p.entries[srv.Name] = pushEntry{server: srv, expiresAt: expires}
+		return nil
+	}
 	evType := EventAdded
 	if existed {
-		if prev.server.Equal(srv) {
-			// Heartbeat refresh only: no need to restart organelle.
-			return nil
-		}
 		evType = EventUpdated
 	}
-
+	// Queue the event before recording the entry: if the queue is full the caller gets
+	// ErrBusy and nothing changes, instead of a success whose event was dropped.
+	if !p.tryEmit(Event{Type: evType, Source: p.Name(), Server: srv}) {
+		return ErrBusy
+	}
+	p.entries[srv.Name] = pushEntry{server: srv, expiresAt: expires}
 	p.logger.Info("registered MCP server via API", "server", srv.Name, "transport", srv.Transport, "ttl", ttl)
-	p.emit(Event{
-		Type:   evType,
-		Source: p.Name(),
-		Server: srv,
-	})
 	return nil
 }
 
@@ -104,23 +108,21 @@ func (p *PushProvider) ExpiresAt(name string) (expires time.Time, ok bool) {
 // Unregister immediately removes a dynamically registered MCP server.
 func (p *PushProvider) Unregister(name string) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	existing, ok := p.entries[name]
-	if ok {
-		delete(p.entries, name)
-	}
-	p.mu.Unlock()
-
 	if !ok {
-		return fmt.Errorf("registered server %q not found", name)
+		return fmt.Errorf("%w: registered server %q not found", ErrNotRegistered, name)
 	}
+	if !p.tryEmit(Event{Type: EventRemoved, Source: p.Name(), Server: existing.server}) {
+		return ErrBusy
+	}
+	delete(p.entries, name)
 	p.logger.Info("unregistered MCP server via API", "server", name)
-	p.emit(Event{
-		Type:   EventRemoved,
-		Source: p.Name(),
-		Server: existing.server,
-	})
 	return nil
 }
+
+// ErrNotRegistered is returned by Unregister for a name that was not registered through the API.
+var ErrNotRegistered = errors.New("not registered through the API")
 
 func (p *PushProvider) reapLoop(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Second)
@@ -131,32 +133,35 @@ func (p *PushProvider) reapLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			var expired []config.ServerConfig
-			p.mu.Lock()
-			for name, entry := range p.entries {
-				if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
-					expired = append(expired, entry.server)
-					delete(p.entries, name)
-				}
-			}
-			p.mu.Unlock()
-
-			for _, srv := range expired {
-				p.logger.Info("evicted expired self-registered server", "server", srv.Name)
-				p.emit(Event{
-					Type:   EventRemoved,
-					Source: p.Name(),
-					Server: srv,
-				})
-			}
+			p.reapExpired(now)
 		}
 	}
 }
 
-func (p *PushProvider) emit(ev Event) {
+// reapExpired removes leases that ended before now. A lease whose removal event cannot be
+// queued stays in place and is retried on the next tick, so no removal is lost.
+func (p *PushProvider) reapExpired(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for name, entry := range p.entries {
+		if entry.expiresAt.IsZero() || !now.After(entry.expiresAt) {
+			continue
+		}
+		if !p.tryEmit(Event{Type: EventRemoved, Source: p.Name(), Server: entry.server}) {
+			p.logger.Warn("register-api event queue full; will retry lease expiry", "server", name)
+			continue
+		}
+		delete(p.entries, name)
+		p.logger.Info("evicted expired self-registered server", "server", name)
+	}
+}
+
+// tryEmit queues ev without blocking and reports whether it was queued.
+func (p *PushProvider) tryEmit(ev Event) bool {
 	select {
 	case p.out <- ev:
+		return true
 	default:
-		p.logger.Warn("register-api event channel full; dropping event", "server", ev.Server.Name)
+		return false
 	}
 }

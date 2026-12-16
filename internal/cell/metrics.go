@@ -188,7 +188,7 @@ func (m *toolMetrics) Record(toolName string, dur time.Duration, errMsg string) 
 	}
 	e, ok := m.byTool[toolName]
 	if !ok {
-		if len(m.byTool) >= m.maxEntries {
+		if len(m.byTool) >= m.maxEntries && !m.evictOldestLocked() {
 			toolName = overflowToolMetricKey
 			e, ok = m.byTool[toolName]
 		}
@@ -213,6 +213,45 @@ func (m *toolMetrics) Record(toolName string, dur time.Duration, errMsg string) 
 		}
 		e.lastError = errMsg
 		e.lastErrorAt = now
+	}
+}
+
+// evictOldestLocked drops the tool entry that was called least recently, so a new tool
+// can be tracked at the limit. The overflow and unknown-tool buckets are never evicted.
+// It reports whether an entry was removed.
+func (m *toolMetrics) evictOldestLocked() bool {
+	var oldestName string
+	var oldest time.Time
+	for name, e := range m.byTool {
+		if name == overflowToolMetricKey || name == unknownToolMetricKey {
+			continue
+		}
+		if oldestName == "" || e.lastCalledAt.Before(oldest) {
+			oldestName, oldest = name, e.lastCalledAt
+		}
+	}
+	if oldestName == "" {
+		return false
+	}
+	delete(m.byTool, oldestName)
+	return true
+}
+
+// RemoveServer drops the per-tool entries of a detached server. Gateway-wide totals
+// keep counting its past calls.
+func (m *toolMetrics) RemoveServer(server string) {
+	if m == nil || server == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name := range m.byTool {
+		if name == overflowToolMetricKey || name == unknownToolMetricKey {
+			continue
+		}
+		if metricServerName(name) == server {
+			delete(m.byTool, name)
+		}
 	}
 }
 
