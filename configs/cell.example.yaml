@@ -55,6 +55,16 @@ policy:
     # - "*__exec*"
   # When true, only tools annotated with readOnlyHint=true are exposed and callable
   read_only: false
+  # Every server gets a trust level from how it was found:
+  #   operator   - this config file, the watched config, or the dashboard
+  #   local      - local files you control (mcp.json import, plugin dir)
+  #   network    - Docker, port scan, mDNS peers
+  #   registered - servers that registered through POST /api/v1/register
+  # A more trusted source can take over a server name from a less trusted one, never the reverse.
+  # min_trust hides and blocks tools of servers below this level (empty = allow every level).
+  # min_trust: local
+  # Servers exempt from min_trust after you have reviewed them.
+  # approved_servers: []
 
 # Zero-Copy MCP Data Plane (Direct Tool-to-Tool IPC without LLM Context Round-Trip)
 dataplane:

@@ -55,6 +55,64 @@ type PolicyConfig struct {
 	Allow    []string `yaml:"allow,omitempty" json:"allow,omitempty"`         // Optional allowlist globs (empty = allow all except deny)
 	Deny     []string `yaml:"deny,omitempty" json:"deny,omitempty"`           // Denylist globs (always takes precedence over allow, e.g. "*__delete_*")
 	ReadOnly bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"` // Restrict execution to tools explicitly annotated with readOnlyHint=true
+	// MinTrust hides and blocks tools of servers discovered with a lower trust level
+	// (operator > local > network > registered). Empty allows every level.
+	MinTrust TrustLevel `yaml:"min_trust,omitempty" json:"min_trust,omitempty"`
+	// ApprovedServers lists server names exempt from MinTrust, e.g. a network server the
+	// operator has reviewed.
+	ApprovedServers []string `yaml:"approved_servers,omitempty" json:"approved_servers,omitempty"`
+}
+
+// TrustLevel says how much the gateway trusts a downstream server, based on how it was found.
+type TrustLevel string
+
+const (
+	// TrustOperator: servers in the gateway's own config file or added by the operator.
+	TrustOperator TrustLevel = "operator"
+	// TrustLocal: servers read from local files the user controls (mcp.json, plugin dir).
+	TrustLocal TrustLevel = "local"
+	// TrustNetwork: servers found on the network (Docker, port scan, mDNS peers).
+	TrustNetwork TrustLevel = "network"
+	// TrustRegistered: servers that registered themselves through the register API.
+	TrustRegistered TrustLevel = "registered"
+)
+
+// Rank orders trust levels; higher is more trusted. Unknown levels rank lowest.
+func (t TrustLevel) Rank() int {
+	switch t {
+	case TrustOperator:
+		return 3
+	case TrustLocal:
+		return 2
+	case TrustNetwork:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// Valid reports whether t is one of the defined trust levels.
+func (t TrustLevel) Valid() bool {
+	switch t {
+	case TrustOperator, TrustLocal, TrustNetwork, TrustRegistered:
+		return true
+	}
+	return false
+}
+
+// TrustForSource maps a discovery source name to its trust level. Providers report their
+// own level; this is the fallback for sources that do not (and for tests).
+func TrustForSource(source string) TrustLevel {
+	switch source {
+	case "static", "filewatch", "manual":
+		return TrustOperator
+	case "mcp-json", "plugindir":
+		return TrustLocal
+	case "docker", "portscan", "mdns":
+		return TrustNetwork
+	default:
+		return TrustRegistered
+	}
 }
 
 // DataPlaneConfig configures the Zero-Copy MCP Data Plane (handle-based direct tool-to-tool IPC).
@@ -291,6 +349,9 @@ type ServerConfig struct {
 	Timeout   time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	Tags      []string          `yaml:"tags,omitempty" json:"tags,omitempty"`
 	IsPeer    bool              `yaml:"is_peer,omitempty" json:"is_peer,omitempty"`
+	// Trust is set by the gateway from the discovery source. It cannot be set in a config
+	// file or a register API request.
+	Trust TrustLevel `yaml:"-" json:"-"`
 }
 
 // IsEnabled returns whether this downstream server should be started (defaults to true).
@@ -627,6 +688,9 @@ func (c *CellConfig) Validate() error {
 	}
 	if err := c.DataPlane.validate(); err != nil {
 		return err
+	}
+	if c.Policy.MinTrust != "" && !c.Policy.MinTrust.Valid() {
+		return fmt.Errorf("unsupported policy.min_trust %q (expected operator, local, network, or registered)", c.Policy.MinTrust)
 	}
 
 	seen := make(map[string]struct{}, len(c.Servers)+len(c.Mesh.Peers))

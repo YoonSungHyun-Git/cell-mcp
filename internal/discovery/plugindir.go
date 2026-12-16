@@ -44,6 +44,9 @@ func NewPluginDirProvider(dirs []string, logger *slog.Logger) *PluginDirProvider
 
 func (p *PluginDirProvider) Name() string { return "plugindir" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *PluginDirProvider) Trust() config.TrustLevel { return config.TrustLocal }
+
 func (p *PluginDirProvider) Start(ctx context.Context) (<-chan Event, error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {

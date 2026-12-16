@@ -45,8 +45,10 @@ type OrganelleStatus struct {
 	LeaseEndsAt   *time.Time           `json:"lease_ends_at,omitempty"`
 	// Exhausted is true when the server stopped after health.restart.max_retries. It no
 	// longer reconnects on its own; POST /api/v1/servers/{name}/retry restarts it.
-	Exhausted bool                `json:"exhausted,omitempty"`
-	Breaker   health.BreakerStats `json:"breaker"`
+	Exhausted bool `json:"exhausted,omitempty"`
+	// Trust is how much the gateway trusts this server, from how it was found.
+	Trust   config.TrustLevel   `json:"trust"`
+	Breaker health.BreakerStats `json:"breaker"`
 }
 
 // TransportFactory allows tests to inject custom transports (e.g. in-memory transports).
@@ -174,6 +176,7 @@ func (o *Organelle) Status() OrganelleStatus {
 		LastSyncedAt:  o.lastSyncedAt,
 		Breaker:       o.breaker.Stats(),
 		Exhausted:     o.exhausted.Load(),
+		Trust:         o.trust(),
 	}
 	if !o.nextRetryAt.IsZero() {
 		t := o.nextRetryAt
@@ -679,6 +682,14 @@ func (o *Organelle) waitRetry(ctx context.Context, d time.Duration) bool {
 		o.logger.Info("reconnect requested; skipping remaining backoff")
 		return true
 	}
+}
+
+// trust returns the server's trust level, derived from its source when unset.
+func (o *Organelle) trust() config.TrustLevel {
+	if o.cfg.Trust != "" {
+		return o.cfg.Trust
+	}
+	return config.TrustForSource(o.source)
 }
 
 // Exhausted reports whether the supervisor stopped for good after using up

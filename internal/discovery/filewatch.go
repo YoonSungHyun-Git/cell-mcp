@@ -36,6 +36,9 @@ func NewFileWatchProvider(path string, logger *slog.Logger) *FileWatchProvider {
 
 func (p *FileWatchProvider) Name() string { return "filewatch" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *FileWatchProvider) Trust() config.TrustLevel { return config.TrustOperator }
+
 func (p *FileWatchProvider) Start(ctx context.Context) (<-chan Event, error) {
 	absPath, err := filepath.Abs(p.path)
 	if err != nil {

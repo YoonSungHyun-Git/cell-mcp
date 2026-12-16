@@ -43,6 +43,9 @@ func NewPushProvider(logger *slog.Logger) *PushProvider {
 
 func (p *PushProvider) Name() string { return "register-api" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *PushProvider) Trust() config.TrustLevel { return config.TrustRegistered }
+
 func (p *PushProvider) Start(ctx context.Context) (<-chan Event, error) {
 	go p.reapLoop(ctx)
 	return p.out, nil
