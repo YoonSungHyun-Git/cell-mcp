@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +52,28 @@ type OrganelleStatus struct {
 	// Trust is how much the gateway trusts this server, from how it was found.
 	Trust   config.TrustLevel   `json:"trust"`
 	Breaker health.BreakerStats `json:"breaker"`
+	// Endpoint says where the server runs: the URL without credentials or query for HTTP
+	// and SSE, or the command name (without arguments) for stdio.
+	Endpoint string `json:"endpoint,omitempty"`
+	// ServerName and ServerVersion are what the server reported when it connected.
+	ServerName    string `json:"server_name,omitempty"`
+	ServerVersion string `json:"server_version,omitempty"`
+}
+
+// safeEndpoint describes where a server runs without exposing secrets: arguments, URL
+// credentials, query strings and fragments are left out.
+func safeEndpoint(cfg config.ServerConfig) string {
+	if cfg.Transport == config.TransportStdio {
+		// Configs may use either separator whatever the host OS, so split on both.
+		cmd := strings.TrimSpace(cfg.Command)
+		return cmd[strings.LastIndexAny(cmd, `/\`)+1:]
+	}
+	u, err := url.Parse(strings.TrimSpace(cfg.URL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.User, u.RawQuery, u.Fragment, u.ForceQuery = nil, "", "", false
+	return u.String()
 }
 
 // TransportFactory allows tests to inject custom transports (e.g. in-memory transports).
@@ -83,6 +107,8 @@ type Organelle struct {
 	state         OrganelleState
 	restarts      int
 	lastErr       string
+	serverName    string
+	serverVersion string
 	lastSyncedAt  time.Time
 	toolCount     int
 	resourceCount int
@@ -178,6 +204,9 @@ func (o *Organelle) Status() OrganelleStatus {
 		Breaker:       o.breaker.Stats(),
 		Exhausted:     o.exhausted.Load(),
 		Trust:         o.trust(),
+		Endpoint:      safeEndpoint(o.cfg),
+		ServerName:    o.serverName,
+		ServerVersion: o.serverVersion,
 	}
 	if !o.nextRetryAt.IsZero() {
 		t := o.nextRetryAt
@@ -488,6 +517,11 @@ func (o *Organelle) syncCapabilities(ctx context.Context, session *mcp.ClientSes
 	var caps *mcp.ServerCapabilities
 	if initRes := session.InitializeResult(); initRes != nil {
 		caps = initRes.Capabilities
+		if initRes.ServerInfo != nil {
+			o.mu.Lock()
+			o.serverName, o.serverVersion = initRes.ServerInfo.Name, initRes.ServerInfo.Version
+			o.mu.Unlock()
+		}
 	}
 
 	var tools []*mcp.Tool

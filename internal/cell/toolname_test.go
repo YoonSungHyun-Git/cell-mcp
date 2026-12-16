@@ -13,6 +13,7 @@ import (
 
 	"github.com/YoonSungHyun-Git/cell-mcp/internal/cell"
 	"github.com/YoonSungHyun-Git/cell-mcp/internal/config"
+	"github.com/YoonSungHyun-Git/cell-mcp/internal/membrane"
 )
 
 func TestDownstreamToolsWithInvalidNamesAreNotAbsorbed(t *testing.T) {
@@ -62,7 +63,7 @@ func TestDownstreamToolsWithInvalidNamesAreNotAbsorbed(t *testing.T) {
 		}
 	}
 
-	raw, _ := json.Marshal(c.SearchToolsSnapshot(ctx, "", 100))
+	raw, _ := json.Marshal(c.SearchToolsSnapshot(ctx, membrane.ToolQuery{Limit: 100, Schema: true}))
 	for _, b := range []string{"alert(1)", "has space", "<b>"} {
 		if strings.Contains(string(raw), b) {
 			t.Errorf("tool catalog API exposes invalid tool name containing %q", b)

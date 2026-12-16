@@ -51,6 +51,8 @@ See [docs/architecture.md](docs/architecture.md) for the system diagram, the dat
 - Bearer token entry is kept in `sessionStorage` for the current tab. **Connect a client** lists the `/mcp`, `/sse`, and register URLs.
 - `POST /api/v1/servers/{name}/retry` skips the remaining reconnect backoff for a server that is waiting to reconnect (`202`; `409` if it is not waiting). It uses the same rules as the other control endpoints. `/status` reports `next_retry_at` for waiting servers, `lease_ends_at` for servers registered with a TTL, `client_tools` (the size of the gateway's `tools/list`), and an `access` section (listen address, whether a token is required, allowed origins and hosts, policy rules, tools hidden by policy). The token value itself is never included.
 - `GET /api/v1/events[?window=<seconds>&limit=<n>]` returns recent activity events, newest first. The gateway keeps the last 500 in memory; they reset on restart.
+- `GET /api/v1/errors[?server=<name>&tool=<name>&limit=<n>]` returns recent failed tool calls with their full error text (up to 8 KB each), newest first. The gateway keeps the last 200 in memory; arguments are not stored.
+- `GET /api/v1/tools` lists every tool when `q` is empty (`limit` up to 5000). `name=<tool>` returns one tool, and `schema=0` leaves out input schemas.
 - `/status` includes latency histograms, p50/p95/p99 estimates (from fixed buckets) and per-server totals. `GET /api/v1/metrics/history[?window=<seconds>]` returns up to one hour of 10-second samples, kept in memory and reset on restart. Both use the same Bearer token as the rest of the API.
 
 ### Context Optimization, Access Policy & Fault Isolation
