@@ -26,6 +26,7 @@ const ui = {
   filter: 'all',
   registerOpen: '',
   events: [],
+  evGroups: {},
   eventsAll: false,
   metricsServer: '',
   tools: [],
@@ -695,6 +696,7 @@ function renderClients() {
 }
 
 // ---------- activity, mesh, access ----------
+const EVENT_BAD = /fail|error|refused|unavailable|lost|opened|stopped|degraded|timeout|exceeded/i;
 const EVENT_TONE = { Breaker: 'bad', Errors: 'bad', Restart: 'warn', Health: 'warn' };
 async function refreshEvents() {
   try {
@@ -718,23 +720,31 @@ function groupEvents(events) {
       const head = out[open[key]];
       head.folded = (head.folded || 0) + 1;
       head.since = e.ts;
+      head.items.push(e);
       return;
     }
-    out.push(Object.assign({}, e));
+    out.push(Object.assign({}, e, { items: [e] }));
     if (repeat && /^reconnect attempt/.test(e.text)) open[key] = out.length - 1;
     else delete open[key];
   });
   return out;
 }
+// Each activity row is a button that opens the event in full, with links to its server.
 function eventItem(e) {
-  const li = h('li');
+  ui.evGroups[e.seq] = e;
+  const li = h('li', 'act-li');
+  const row = h('button', 'act-btn');
+  row.type = 'button';
+  row.dataset.act = 'event-open';
+  row.dataset.seq = String(e.seq);
+  li.appendChild(row);
   const t = h('time', 'act-time', Charts.clock(Date.parse(e.ts)));
   t.dateTime = e.ts;
   t.title = new Date(e.ts).toLocaleString();
-  li.appendChild(t);
+  row.appendChild(t);
   const kind = Object.prototype.hasOwnProperty.call(EVENT_TONE, e.kind) && /failed|opened|lost|stopped|degraded/.test(e.text)
     ? EVENT_TONE[e.kind] : '';
-  li.appendChild(h('span', 'act-kind' + (kind ? ' ' + kind : ''), e.kind));
+  row.appendChild(h('span', 'act-kind' + (kind ? ' ' + kind : ''), e.kind));
   const cell = h('div', 'act-cell');
   const txt = h('span', 'act-text');
   if (e.server) {
@@ -742,11 +752,21 @@ function eventItem(e) {
     txt.appendChild(document.createTextNode(' '));
   }
   txt.appendChild(document.createTextNode(e.text));
-  txt.title = (e.server ? e.server + ' ' : '') + e.text;
+  row.title = 'Show details';
   cell.appendChild(txt);
   if (e.folded) cell.appendChild(h('div', 'act-note', plural(e.folded, 'earlier failed attempt') + ' since ' + Charts.clock(Date.parse(e.since))));
-  li.appendChild(cell);
+  row.appendChild(cell);
   return li;
+}
+function openEvent(seq) {
+  const g = ui.evGroups[seq];
+  if (!g) return;
+  const records = g.items.map(ev => ({ ts: ev.ts, server: ev.server, message: ev.text, label: ev.kind }));
+  openErrors({
+    title: g.kind + (g.server ? ' · ' + g.server : ''),
+    meta: records.length > 1 ? plural(records.length, 'event') + ' folded into this row · newest first' : 'Activity event',
+    records,
+  });
 }
 function renderActivity() {
   const grouped = groupEvents(ui.events);
@@ -1672,7 +1692,7 @@ function errItem(rec, i, act, current) {
   b.appendChild(t);
   const p = parseError(rec.message);
   const top = h('span', 'ei-top');
-  top.appendChild(h('span', 'err-kind', p.kind));
+  top.appendChild(h('span', 'err-kind' + (rec.label && !EVENT_BAD.test(rec.message) ? ' plain' : ''), rec.label || p.kind));
   top.appendChild(h('span', 'ei-tool', rec.tool ? toolLabel(rec.tool) : serverLabel(rec.server || '')));
   b.appendChild(top);
   b.appendChild(h('span', 'err-msg', p.summary));
@@ -1706,7 +1726,7 @@ async function openErrors(opts) {
 function renderErrDialog() {
   const d = ui.errDlg;
   const n = d.records.length;
-  $('edMeta').textContent = d.loading ? 'Loading…' : d.opts.records ? '' : n ? plural(n, 'failed call') + ' kept · newest first' : '';
+  $('edMeta').textContent = d.loading ? 'Loading…' : d.opts.records ? (d.opts.meta || '') : n ? plural(n, 'failed call') + ' kept · newest first' : '';
   const ol = $('edList');
   ol.replaceChildren();
   if (!n && !d.loading) {
@@ -1725,7 +1745,9 @@ function renderErrDetail(rec) {
   if (!rec) return;
   const p = parseError(rec.message);
   box.appendChild(h('p', 'err-headline', p.summary));
-  const facts = [['Kind', p.kind]];
+  const facts = [];
+  if (rec.label) facts.push(['Event', rec.label]);
+  if (!rec.label || EVENT_BAD.test(rec.message)) facts.push(['Kind', p.kind]);
   if (rec.tool) facts.push(['Tool', toolLabel(rec.tool)]);
   if (rec.server) facts.push(['Server', serverLabel(rec.server)]);
   if (rec.ts) facts.push(['When', new Date(rec.ts).toLocaleString()]);
@@ -1752,6 +1774,22 @@ function renderErrDetail(rec) {
     box.appendChild(sec);
   }
   if (rec.truncated) box.appendChild(h('p', 'err-note', 'The message was longer than 8 KB, so its end was cut.'));
+  // Where to go next: the server's detail page and its failed calls.
+  const srv = rec.server && (ui.status.organelles || []).some(o => o.name === rec.server) ? rec.server : '';
+  if (srv || rec.tool) {
+    const links = h('div', 'err-links');
+    const link = (label, act, data) => {
+      const b = h('button', 'btn btn-small', label);
+      b.type = 'button';
+      b.dataset.act = act;
+      Object.keys(data).forEach(k => { b.dataset[k] = data[k]; });
+      links.appendChild(b);
+    };
+    if (srv) link('Open ' + srv + ' details', 'select-server', { server: srv });
+    if (srv && !ui.errDlg.opts.server) link('Failed calls on ' + srv, 'view-errors', { server: srv });
+    if (rec.tool && !SPECIAL[rec.tool]) link('Open tool', 'pick-tool', { tool: rec.tool });
+    box.appendChild(links);
+  }
   raw.textContent = rec.message || '';
   const v = ui.errDlg.view;
   box.classList.toggle('hidden', v !== 'parsed');
@@ -2021,9 +2059,13 @@ document.addEventListener('click', ev => {
     ui.memo.metrics = null;
     if (location.hash === '#tools') renderAll(); else location.hash = '#tools';
     window.scrollTo(0, 0);
+  } else if (act === 'event-open') {
+    openEvent(el.dataset.seq);
   } else if (act === 'select-server') {
+    if ($('errDlg').open) $('errDlg').close();
     selectServer(el.dataset.server);
   } else if (act === 'pick-tool') {
+    if ($('errDlg').open) $('errDlg').close();
     pickTool(el.dataset.tool);
   } else if (act === 'tool-group') {
     ui.toolGroup = el.dataset.group;
