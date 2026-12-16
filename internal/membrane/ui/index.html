@@ -18,6 +18,16 @@
     <div class="top-actions">
       <span class="muted" id="updated" aria-live="polite">Connecting…</span>
       <div class="pop-anchor">
+        <button class="btn btn-icon" id="btnAlerts" aria-expanded="false" aria-controls="alertsPop" aria-label="Alerts" title="Alerts">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 1.75a4 4 0 0 0-4 4v2.6L2.75 11h10.5L12 8.35v-2.6a4 4 0 0 0-4-4Z M6.25 12.75a1.75 1.75 0 0 0 3.5 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+          <span class="alert-count hidden" id="alertCount"></span>
+        </button>
+        <div class="popover alerts-pop hidden" id="alertsPop" role="dialog" aria-labelledby="attTitle">
+          <p class="pop-title" id="attTitle">No alerts</p>
+          <div class="att-body" id="attRows"></div>
+        </div>
+      </div>
+      <div class="pop-anchor">
         <button class="btn" id="btnConnect" aria-expanded="false" aria-controls="connectPop">Connect a client</button>
         <div class="popover hidden" id="connectPop" role="dialog" aria-label="Client endpoints">
           <p class="pop-title">Point an MCP client at one of these URLs</p>
@@ -336,14 +346,6 @@
 </main>
 
 <!-- Floats over every tab so a failing server never pushes the page around. -->
-<aside class="attention hidden" id="attention" aria-labelledby="attTitle">
-  <div class="att-head">
-    <span class="att-dot" aria-hidden="true"></span>
-    <h2 id="attTitle"></h2>
-    <button type="button" class="att-min" id="attToggle" aria-expanded="true" aria-controls="attRows">Minimize</button>
-  </div>
-  <div class="att-body" id="attRows"></div>
-</aside>
 
 <template id="tplRegister">
   <form class="register" novalidate>

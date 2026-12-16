@@ -388,12 +388,14 @@ function renderUpdated() {
 // ---------- overview ----------
 function renderAttention(rows) {
   const bad = sortRows(rows.filter(needsAttention));
-  const box = $('attention');
+  updateAlertCount(bad);
   const sig = bad.map(r => [r.name, r.state, r.exhausted, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
-  applyAttCollapse(bad);
   if (!changed('attention', sig)) return;
-  if (!bad.length) { box.classList.add('hidden'); return; }
-  box.classList.remove('hidden');
+  if (!bad.length) {
+    $('attTitle').textContent = 'No alerts';
+    $('attRows').replaceChildren(h('p', 'muted small', 'Every server is connected and answering.'));
+    return;
+  }
   $('attTitle').textContent = plural(bad.length, 'server needs', 'servers need') + ' attention';
   const wrap = $('attRows');
   wrap.replaceChildren();
@@ -453,29 +455,28 @@ function renderAttention(rows) {
 
 // Minimized stays minimized for the servers it was minimized for; a newly failing
 // server opens the panel again. Kept per browser tab.
-const ATT_KEY = 'cell_mcp_att_min';
-function attNames(bad) { return bad.map(r => r.name).sort(); }
-function applyAttCollapse(bad) {
-  const hiddenFor = (sessionStorage.getItem(ATT_KEY) || '').split('\n').filter(Boolean);
-  const collapsed = bad.length > 0 && attNames(bad).every(n => hiddenFor.includes(n));
-  $('attention').classList.toggle('collapsed', collapsed);
-  const t = $('attToggle');
-  t.textContent = collapsed ? 'Show' : 'Minimize';
-  t.setAttribute('aria-expanded', String(!collapsed));
+// The count turns red when a server starts failing that the user has not seen in the
+// list yet; opening the list marks them seen. Kept per browser tab.
+const SEEN_KEY = 'cell_mcp_alerts_seen';
+function seenAlerts() { return (sessionStorage.getItem(SEEN_KEY) || '').split('\n').filter(Boolean); }
+function updateAlertCount(bad) {
+  const names = bad.map(r => r.name);
+  const seen = seenAlerts().filter(n => names.includes(n)); // a recovered server is forgotten
+  sessionStorage.setItem(SEEN_KEY, seen.join('\n'));
+  const unseen = names.some(n => !seen.includes(n));
+  const c = $('alertCount');
+  c.textContent = String(bad.length);
+  c.classList.toggle('hidden', !bad.length);
+  c.classList.toggle('unseen', unseen);
+  const label = bad.length ? plural(bad.length, 'server needs', 'servers need') + ' attention' : 'Alerts';
+  $('btnAlerts').title = label;
+  $('btnAlerts').setAttribute('aria-label', label);
 }
-// Acting on the panel (View errors, Retry) means the user has it in hand: fold it away
-// the same way Minimize does, so it stops covering the page.
-function minimizeAttention() {
-  const bad = ui.status ? serverRows().filter(needsAttention) : [];
-  if (!bad.length) return;
-  sessionStorage.setItem(ATT_KEY, attNames(bad).join('\n'));
-  applyAttCollapse(bad);
-}
-function toggleAttention() {
-  const bad = ui.status ? serverRows().filter(needsAttention) : [];
-  if ($('attention').classList.contains('collapsed')) sessionStorage.removeItem(ATT_KEY);
-  else sessionStorage.setItem(ATT_KEY, attNames(bad).join('\n'));
-  applyAttCollapse(bad);
+function markAlertsSeen() {
+  if (!ui.status) return;
+  const bad = serverRows().filter(needsAttention);
+  sessionStorage.setItem(SEEN_KEY, bad.map(r => r.name).join('\n'));
+  updateAlertCount(bad);
 }
 
 function renderStrip(rows) {
@@ -1934,7 +1935,7 @@ function togglePopover(btn, pop) {
   }
 }
 function closePopovers() {
-  [['btnConnect', 'connectPop'], ['btnToken', 'tokenPop']].forEach(([b, p]) => {
+  [['btnAlerts', 'alertsPop'], ['btnConnect', 'connectPop'], ['btnToken', 'tokenPop']].forEach(([b, p]) => {
     $(p).classList.add('hidden');
     $(b).setAttribute('aria-expanded', 'false');
   });
@@ -2021,7 +2022,7 @@ document.addEventListener('click', ev => {
   const el = t.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
-  if ((act === 'view-errors' || act === 'retry') && el.closest('#attention')) minimizeAttention();
+  if ((act === 'view-errors' || act === 'retry') && el.closest('#alertsPop')) closePopovers();
   if (act === 'filter') {
     ui.filter = el.dataset.filter;
     ui.ovPage = ui.srvPage = 0;
@@ -2110,6 +2111,10 @@ document.addEventListener('keydown', ev => {
 });
 window.addEventListener('scroll', () => closeMenus(), { passive: true });
 
+$('btnAlerts').addEventListener('click', () => {
+  togglePopover($('btnAlerts'), $('alertsPop'));
+  if (!$('alertsPop').classList.contains('hidden')) markAlertsSeen();
+});
 $('btnConnect').addEventListener('click', () => togglePopover($('btnConnect'), $('connectPop')));
 $('btnToken').addEventListener('click', () => {
   togglePopover($('btnToken'), $('tokenPop'));
@@ -2161,7 +2166,6 @@ $('toolList').addEventListener('click', ev => {
   if (b) selectTool(b.dataset.tool);
 });
 $('rToggleJson').addEventListener('click', toggleJson);
-$('attToggle').addEventListener('click', toggleAttention);
 $('authFix').addEventListener('click', ev => {
   ev.stopPropagation(); // the document handler would close the popover again
   $('authNotice').classList.add('hidden');
