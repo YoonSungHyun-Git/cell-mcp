@@ -13,7 +13,7 @@
   <div class="wrap topbar-row">
     <div class="brand">
       <span class="brand-name">cell-mcp</span>
-      <span class="brand-meta mono" id="cellMeta"></span>
+      <span class="brand-meta" id="cellMeta"></span>
     </div>
     <div class="top-actions">
       <span class="muted" id="updated" aria-live="polite">Connecting…</span>
@@ -57,11 +57,6 @@
 
 <!-- Overview -->
 <main class="wrap view" id="view-overview" data-view="overview">
-  <section class="attention hidden" id="attention" aria-labelledby="attTitle">
-    <h2 id="attTitle"></h2>
-    <div id="attRows"></div>
-  </section>
-
   <section class="strip" aria-label="Summary">
     <div class="strip-cell">
       <div class="strip-label">Servers healthy</div>
@@ -103,15 +98,15 @@
     </div>
   </section>
 
-  <div class="cols">
-    <section class="panel col-main" aria-labelledby="ovSrvTitle">
+  <div class="cols cols-stretch">
+    <section class="panel col-main panel-fill" aria-labelledby="ovSrvTitle">
       <div class="panel-head">
         <h2 id="ovSrvTitle">Servers</h2>
         <div class="head-actions" data-server-controls="overview"></div>
       </div>
       <div data-register-slot="overview"></div>
       <div class="table-scroll"><table class="t" data-servers-table="overview"></table></div>
-      <div class="panel-foot" id="ovSrvFoot"></div>
+      <div class="panel-foot pager" id="ovSrvFoot"></div>
     </section>
 
     <div class="col-side">
@@ -169,7 +164,8 @@
       <div class="head-actions" data-server-controls="servers"></div>
     </div>
     <div data-register-slot="servers"></div>
-    <div class="table-scroll"><table class="t" data-servers-table="servers"></table></div>
+    <div class="table-scroll fixed-rows"><table class="t" data-servers-table="servers"></table></div>
+    <div class="panel-foot pager" id="srvFoot"></div>
   </section>
 
   <div class="detail hidden" id="srvDetail">
@@ -336,6 +332,16 @@
     </section>
   </div>
 </main>
+
+<!-- Floats over every tab so a failing server never pushes the page around. -->
+<aside class="attention hidden" id="attention" aria-labelledby="attTitle">
+  <div class="att-head">
+    <span class="att-dot" aria-hidden="true"></span>
+    <h2 id="attTitle"></h2>
+    <button type="button" class="att-min" id="attToggle" aria-expanded="true" aria-controls="attRows">Minimize</button>
+  </div>
+  <div class="att-body" id="attRows"></div>
+</aside>
 
 <template id="tplRegister">
   <form class="register" novalidate>

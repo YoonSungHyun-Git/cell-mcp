@@ -9,7 +9,8 @@
 const $ = id => document.getElementById(id);
 const WINDOW_S = 300;          // "last 5 min" window used by rates and percentiles
 const SNAP_KEEP_MS = 7 * 60e3; // keep a little more than the window
-const OVERVIEW_ROWS = 7;
+const OVERVIEW_ROWS = 6;
+const SERVER_ROWS = 5;
 const STATE_ORDER = { isolated: 0, stopped: 1, degraded: 2, connecting: 3, healthy: 4 };
 const STATE_LABEL = { healthy: 'Healthy', degraded: 'Degraded', isolated: 'Isolated', connecting: 'Connecting', stopped: 'Stopped' };
 const SPECIAL = { '__gateway__': 'gateway (built-in)', '__unknown__': 'unknown tool', '__other__': 'other tools' };
@@ -33,6 +34,8 @@ const ui = {
   pendingPick: '',
   metricsFailing: false,
   metricsPage: 0,
+  ovPage: 0,
+  srvPage: 0,
   toolsView: 'metrics',
   selServer: '',
   srvErrors: { key: '', list: [] },
@@ -74,6 +77,12 @@ function versionText(v) {
   return /^\d/.test(v) ? 'v' + v : v;
 }
 
+// Development builds carry a Go pseudo-version (v1.4.1-0.20261216034728-9d73e10541b5+dirty);
+// the header shows "dev build 9d73e10" and keeps the full string in a tooltip.
+function shortVersion(v) {
+  const m = /-0\.\d{14}-([0-9a-f]{7})[0-9a-f]*(\+dirty)?$/.exec(v || '');
+  return m ? 'dev build ' + m[1] + (m[2] ? '+' : '') : versionText(v);
+}
 function durationText(sec) {
   sec = Math.max(0, Math.round(sec));
   if (sec < 60) return sec + ' s';
@@ -347,8 +356,19 @@ function worstTool(server) {
 // ---------- header ----------
 function renderHeader() {
   const s = ui.status;
-  $('cellMeta').textContent = [s.cell_id || s.cell_name, versionText(s.version), location.host,
-    s.uptime_seconds !== undefined ? 'up ' + durationText(s.uptime_seconds) : ''].filter(Boolean).join(' · ');
+  const items = [
+    [s.cell_id || s.cell_name, 'mono', ''],
+    [shortVersion(s.version), '', versionText(s.version)],
+    [location.host, 'mono', ''],
+    [s.uptime_seconds !== undefined ? 'up ' + durationText(s.uptime_seconds) : '', '', ''],
+  ].filter(i => i[0]);
+  if (changed('header', items)) {
+    $('cellMeta').replaceChildren(...items.map(([text, cls, title]) => {
+      const n = h('span', 'meta-item' + (cls ? ' ' + cls : ''), text);
+      if (title && title !== text) n.title = title;
+      return n;
+    }));
+  }
   document.title = 'cell-mcp · ' + (s.cell_name || s.cell_id || 'gateway');
 }
 function renderUpdated() {
@@ -367,6 +387,7 @@ function renderAttention(rows) {
   const bad = sortRows(rows.filter(needsAttention));
   const box = $('attention');
   const sig = bad.map(r => [r.name, r.state, r.exhausted, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
+  applyAttCollapse(bad);
   if (!changed('attention', sig)) return;
   if (!bad.length) { box.classList.add('hidden'); return; }
   box.classList.remove('hidden');
@@ -425,6 +446,25 @@ function renderAttention(rows) {
     wrap.appendChild(row);
   });
   tickCountdowns();
+}
+
+// Minimized stays minimized for the servers it was minimized for; a newly failing
+// server opens the panel again. Kept per browser tab.
+const ATT_KEY = 'cell_mcp_att_min';
+function attNames(bad) { return bad.map(r => r.name).sort(); }
+function applyAttCollapse(bad) {
+  const hiddenFor = (sessionStorage.getItem(ATT_KEY) || '').split('\n').filter(Boolean);
+  const collapsed = bad.length > 0 && attNames(bad).every(n => hiddenFor.includes(n));
+  $('attention').classList.toggle('collapsed', collapsed);
+  const t = $('attToggle');
+  t.textContent = collapsed ? 'Show' : 'Minimize';
+  t.setAttribute('aria-expanded', String(!collapsed));
+}
+function toggleAttention() {
+  const bad = ui.status ? serverRows().filter(needsAttention) : [];
+  if ($('attention').classList.contains('collapsed')) sessionStorage.removeItem(ATT_KEY);
+  else sessionStorage.setItem(ATT_KEY, attNames(bad).join('\n'));
+  applyAttCollapse(bad);
 }
 
 function renderStrip(rows) {
@@ -810,6 +850,28 @@ function renderAccess() {
 }
 
 // ---------- servers table (shared by Overview and Servers) ----------
+function pagerInto(foot, act, page, total, per, always) {
+  const pages = Math.max(1, Math.ceil(total / per));
+  if (!changed('pager-' + act, [page, total, pages])) return;
+  foot.replaceChildren();
+  if (pages <= 1 && !always) return;
+  const start = page * per;
+  foot.appendChild(h('span', null, total ? 'Showing ' + (start + 1) + '–' + Math.min(start + per, total) + ' of ' + total : 'Nothing to show'));
+  const nav = h('div', 'pager-btns');
+  const btn = (label, dir, disabled) => {
+    const b = h('button', 'btn btn-small', label);
+    b.type = 'button';
+    b.dataset.act = act;
+    b.dataset.dir = String(dir);
+    b.disabled = disabled;
+    return b;
+  };
+  nav.appendChild(btn('Previous', -1, page === 0));
+  nav.appendChild(h('span', null, 'Page ' + (page + 1) + ' of ' + pages));
+  nav.appendChild(btn('Next', 1, page >= pages - 1));
+  foot.appendChild(nav);
+}
+
 function renderServerControls(rows) {
   const problems = rows.filter(needsAttention).length;
   document.querySelectorAll('[data-server-controls]').forEach(box => {
@@ -840,9 +902,12 @@ function renderServerTables(rows) {
   const shown = ui.filter === 'problems' ? sorted.filter(needsAttention) : sorted;
   document.querySelectorAll('[data-servers-table]').forEach(table => {
     const where = table.dataset.serversTable;
-    const list = where === 'overview' ? shown.slice(0, OVERVIEW_ROWS) : shown;
+    const per = where === 'overview' ? OVERVIEW_ROWS : SERVER_ROWS;
+    const key = where === 'overview' ? 'ovPage' : 'srvPage';
+    ui[key] = Math.max(0, Math.min(ui[key], Math.ceil(shown.length / per) - 1));
+    const list = shown.slice(ui[key] * per, (ui[key] + 1) * per);
     const sig = list.map(r => [r.name === ui.selServer, r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.trust, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
-    if (!changed('tbl-' + where, [ui.filter, rows.length, sig])) return;
+    if (!changed('tbl-' + where, [ui.filter, rows.length, ui[key], sig])) return;
     table.replaceChildren();
     const thead = h('thead');
     const hr = h('tr');
@@ -918,14 +983,10 @@ function renderServerTables(rows) {
     table.appendChild(tbody);
   });
   tickCountdowns();
-  const foot = $('ovSrvFoot');
-  foot.replaceChildren();
-  if (shown.length > OVERVIEW_ROWS) {
-    foot.appendChild(document.createTextNode('Showing ' + OVERVIEW_ROWS + ' of ' + shown.length + ' · '));
-    const a = h('a', null, 'Show all');
-    a.href = '#servers';
-    foot.appendChild(a);
-  }
+  // Both lists page instead of growing. The Servers tab always shows its pager line so the
+  // card keeps one height; the Overview card already matches the charts beside it.
+  pagerInto($('ovSrvFoot'), 'ov-page', ui.ovPage, shown.length, OVERVIEW_ROWS, false);
+  pagerInto($('srvFoot'), 'srv-page', ui.srvPage, shown.length, SERVER_ROWS, true);
   $('srvSub').textContent = rows.length ? plural(rows.length, 'server') + ' · rates over the ' + minutesLabel(WINDOW_S) : '';
 }
 
@@ -1914,6 +1975,7 @@ document.addEventListener('click', ev => {
   const act = el.dataset.act;
   if (act === 'filter') {
     ui.filter = el.dataset.filter;
+    ui.ovPage = ui.srvPage = 0;
     renderAll();
   } else if (act === 'open-register') {
     ui.registerOpen = ui.registerOpen === el.dataset.slot ? '' : el.dataset.slot;
@@ -1942,6 +2004,12 @@ document.addEventListener('click', ev => {
   } else if (act === 'met-filter') {
     ui.metricsFailing = !!el.dataset.failing;
     ui.metricsPage = 0;
+    renderAll();
+  } else if (act === 'ov-page') {
+    ui.ovPage += Number(el.dataset.dir) || 0;
+    renderAll();
+  } else if (act === 'srv-page') {
+    ui.srvPage += Number(el.dataset.dir) || 0;
     renderAll();
   } else if (act === 'met-page') {
     ui.metricsPage += Number(el.dataset.dir) || 0;
@@ -2037,6 +2105,7 @@ $('toolList').addEventListener('click', ev => {
   if (b) selectTool(b.dataset.tool);
 });
 $('rToggleJson').addEventListener('click', toggleJson);
+$('attToggle').addEventListener('click', toggleAttention);
 $('actMore').addEventListener('click', () => { ui.eventsAll = !ui.eventsAll; renderActivity(); });
 $('rRun').addEventListener('click', runTool);
 $('rForm').addEventListener('keydown', ev => {
