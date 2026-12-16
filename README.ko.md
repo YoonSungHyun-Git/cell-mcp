@@ -114,20 +114,20 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 `go install`로 설치할 수도 있습니다(v1.4.0 다음 릴리스부터 가능합니다. 이전 태그는 모듈 경로가 달랐습니다).
 
 ```bash
-go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@v1.6.0
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
-버전 대신 `@latest`를 쓰면 가장 최신 릴리스를 설치합니다.
+버전을 고정하려면 `latest` 대신 릴리스 태그를 씁니다(예: `@v1.6.1`).
 
 ### Docker 실행
 
 v1.5.1부터 릴리스할 때마다 멀티 아키텍처 이미지(linux/amd64, linux/arm64)를 GitHub Container Registry에 올립니다. 로그인 없이 받을 수 있습니다.
 
 ```bash
-docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:v1.6.0
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
 ```
 
-이미지 태그는 릴리스 태그와 같고 앞에 `v`가 붙습니다(`1.6.0`이 아니라 `v1.6.0`). `latest`는 가장 최신 릴리스를 가리킵니다.
+`latest`는 가장 최신 릴리스를 가리킵니다. 버전을 고정하려면 릴리스 태그를 쓰며, 앞에 `v`가 붙습니다(`:1.6.1`이 아니라 `:v1.6.1`). 태그 목록은 [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) 페이지에 있습니다.
 
 직접 빌드하려면:
 
