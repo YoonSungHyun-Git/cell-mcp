@@ -463,6 +463,14 @@ function applyAttCollapse(bad) {
   t.textContent = collapsed ? 'Show' : 'Minimize';
   t.setAttribute('aria-expanded', String(!collapsed));
 }
+// Acting on the panel (View errors, Retry) means the user has it in hand: fold it away
+// the same way Minimize does, so it stops covering the page.
+function minimizeAttention() {
+  const bad = ui.status ? serverRows().filter(needsAttention) : [];
+  if (!bad.length) return;
+  sessionStorage.setItem(ATT_KEY, attNames(bad).join('\n'));
+  applyAttCollapse(bad);
+}
 function toggleAttention() {
   const bad = ui.status ? serverRows().filter(needsAttention) : [];
   if ($('attention').classList.contains('collapsed')) sessionStorage.removeItem(ATT_KEY);
@@ -2013,6 +2021,7 @@ document.addEventListener('click', ev => {
   const el = t.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
+  if ((act === 'view-errors' || act === 'retry') && el.closest('#attention')) minimizeAttention();
   if (act === 'filter') {
     ui.filter = el.dataset.filter;
     ui.ovPage = ui.srvPage = 0;
