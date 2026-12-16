@@ -114,20 +114,20 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 Or install with `go install` (releases after v1.4.0; earlier tags used a different module path):
 
 ```bash
-go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@v1.6.0
+go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
-Use `@latest` instead of a version to get the newest release.
+To pin a version, use its release tag instead of `latest`, for example `@v1.6.1`.
 
 ### Docker
 
 Each release publishes a multi-arch image (linux/amd64, linux/arm64) to GitHub Container Registry, starting with v1.5.1. No login is needed:
 
 ```bash
-docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:v1.6.0
+docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
 ```
 
-Image tags match release tags, including the leading `v` (`v1.6.0`, not `1.6.0`). `latest` points to the newest release.
+`latest` points to the newest release. To pin a version, use its release tag, including the leading `v` (`:v1.6.1`, not `:1.6.1`). Tags are listed on the [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) page.
 
 To build it yourself instead:
 
