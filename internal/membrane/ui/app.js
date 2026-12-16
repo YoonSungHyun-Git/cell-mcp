@@ -788,7 +788,7 @@ function renderActivity() {
   const ol = $('actList');
   ol.replaceChildren();
   if (!list.length) {
-    const li = h('li');
+    const li = h('li', 'act-empty');
     li.appendChild(h('span', 'empty', 'Nothing happened in the last hour.'));
     ol.appendChild(li);
   }
@@ -1684,7 +1684,7 @@ function renderServerEvents(server) {
   const ol = $('sdEvents');
   ol.replaceChildren();
   if (!evs.length) {
-    const li = h('li');
+    const li = h('li', 'act-empty');
     li.appendChild(h('span', 'empty', 'Nothing happened on this server in the last hour.'));
     ol.appendChild(li);
   }
