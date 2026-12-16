@@ -391,6 +391,7 @@ function renderAttention(rows) {
   updateAlertCount(bad);
   const sig = bad.map(r => [r.name, r.state, r.exhausted, r.lastError, r.nextRetry, r.breaker.state, r.breaker.consecutive_failures, r.win && r.win.errors, r.win && r.win.calls]);
   if (!changed('attention', sig)) return;
+  $('alertsPop').classList.toggle('has-alerts', bad.length > 0);
   if (!bad.length) {
     $('attTitle').textContent = 'No alerts';
     $('attRows').replaceChildren(h('p', 'muted small', 'Every server is connected and answering.'));
