@@ -22,6 +22,9 @@ type PushProvider struct {
 	entries map[string]pushEntry
 	out     chan Event
 	logger  *slog.Logger
+
+	// reapInterval is how often expired TTL leases are evicted (default 1s; tests shorten it).
+	reapInterval time.Duration
 }
 
 type pushEntry struct {
@@ -38,6 +41,8 @@ func NewPushProvider(logger *slog.Logger) *PushProvider {
 		entries: make(map[string]pushEntry),
 		out:     make(chan Event, 64),
 		logger:  logger.With("provider", "register-api"),
+
+		reapInterval: time.Second,
 	}
 }
 
@@ -128,7 +133,7 @@ func (p *PushProvider) Unregister(name string) error {
 var ErrNotRegistered = errors.New("not registered through the API")
 
 func (p *PushProvider) reapLoop(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(p.reapInterval)
 	defer ticker.Stop()
 
 	for {

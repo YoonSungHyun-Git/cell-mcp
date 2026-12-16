@@ -116,6 +116,7 @@ func TestMCPJSONProviderAutoImportsAndSkipsSelf(t *testing.T) {
 	}
 
 	p := discovery.NewMCPJSONProvider([]string{jsonPath}, quietLogger())
+	p.SetDebounceForTest(testDebounce)
 	ch, err := p.Start(ctx)
 	if err != nil {
 		t.Fatalf("MCPJSONProvider.Start: %v", err)
@@ -130,7 +131,7 @@ func TestMCPJSONProviderAutoImportsAndSkipsSelf(t *testing.T) {
 	select {
 	case extra := <-ch:
 		t.Fatalf("unexpected extra event (self or disabled should be skipped): %+v", extra)
-	case <-time.After(350 * time.Millisecond):
+	case <-time.After(testDebounce + quietWindow):
 	}
 
 	// Edit mcp.json to add a second server -> hot-reloads automatically.
@@ -159,6 +160,7 @@ func TestPushProviderRegisterAndTTLExpiry(t *testing.T) {
 	defer cancel()
 
 	p := discovery.NewPushProvider(quietLogger())
+	p.SetReapIntervalForTest(20 * time.Millisecond)
 	ch, err := p.Start(ctx)
 	if err != nil {
 		t.Fatalf("PushProvider.Start: %v", err)
@@ -168,7 +170,7 @@ func TestPushProviderRegisterAndTTLExpiry(t *testing.T) {
 		Name:      "ephemeral-svc",
 		Transport: config.TransportHTTP,
 		URL:       "http://192.168.1.99:9000/mcp",
-	}, 600*time.Millisecond)
+	}, 200*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}

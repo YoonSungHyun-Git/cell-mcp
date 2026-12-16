@@ -94,84 +94,31 @@ func main() {
 		cfg.Cell.Version = binaryVersion()
 	}
 
-	// Apply zero-config auto gateway preset first so explicit flags can still override it.
-	if *autoMode {
-		cfg.EnableAutoGateway()
-	}
-
-	// Apply CLI flag overrides.
-	if *transport != "" {
-		cfg.Upstream.Transport = config.TransportType(strings.ToLower(*transport))
-	}
-	if *addr != "" {
-		cfg.Upstream.Address = *addr
-	}
-	if *endpoint != "" {
-		cfg.Upstream.Endpoint = *endpoint
-	}
-	if *authToken != "" {
-		cfg.Upstream.AuthToken = *authToken
-	} else if cfg.Upstream.AuthToken == "" {
-		cfg.Upstream.AuthToken = strings.TrimSpace(os.Getenv("CELL_AUTH_TOKEN"))
-	}
-	if *allowOpenCtl {
-		cfg.Upstream.AllowUnauthenticatedControl = true
-	}
-	if *insecureNoAuth {
-		cfg.Upstream.InsecureNoAuth = true
-		cfg.Mesh.InsecureNoAuth = true
-	}
-	if *logLevel != "" {
-		cfg.Cell.LogLevel = *logLevel
-	}
-	if *watch {
-		cfg.Discovery.WatchConfig = true
-	}
-	if *pluginDir != "" {
-		cfg.Discovery.PluginDirs = append(cfg.Discovery.PluginDirs, *pluginDir)
-	}
-	if *importMCPJSON != "" {
-		for _, p := range strings.Split(*importMCPJSON, ",") {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				cfg.Discovery.ImportMCPJSON = append(cfg.Discovery.ImportMCPJSON, trimmed)
-			}
-		}
-	}
-	if *dockerScan {
-		cfg.Discovery.Docker.Enabled = true
-	}
-	if *dockerHost != "" {
-		cfg.Discovery.Docker.Enabled = true
-		cfg.Discovery.Docker.Host = *dockerHost
-	}
-	if *autoLAN {
-		cfg.Discovery.PortScan.Enabled = true
-		cfg.Discovery.PortScan.AutoLAN = true
-	}
-	if *routingMode != "" {
-		cfg.Routing.Mode = config.RoutingMode(strings.ToLower(*routingMode))
-	}
-	if *metaThreshold > 0 {
-		cfg.Routing.MetaThreshold = *metaThreshold
-	}
-	if *dpThreshold > 0 {
-		cfg.DataPlane.ThresholdBytes = *dpThreshold
-	}
-	if *meshEnabled || *mdnsEnabled {
-		cfg.Mesh.Enabled = true
-	}
-	if *mdnsEnabled {
-		cfg.Mesh.MDNS.Enabled = true
-	}
-	if *meshCluster != "" {
-		cfg.Mesh.Cluster = *meshCluster
-	}
-	if *meshRole != "" {
-		cfg.Mesh.Role = config.MeshRole(strings.ToLower(*meshRole))
-	}
-	if *meshToken != "" {
-		cfg.Mesh.AuthToken = *meshToken
-	}
+	applyFlags(cfg, flagValues{
+		Auto:           *autoMode,
+		Watch:          *watch,
+		PluginDir:      *pluginDir,
+		ImportMCPJSON:  *importMCPJSON,
+		Docker:         *dockerScan,
+		DockerHost:     *dockerHost,
+		AutoLAN:        *autoLAN,
+		RoutingMode:    *routingMode,
+		MetaThreshold:  *metaThreshold,
+		DPThreshold:    *dpThreshold,
+		Mesh:           *meshEnabled,
+		MDNS:           *mdnsEnabled,
+		MeshCluster:    *meshCluster,
+		MeshRole:       *meshRole,
+		MeshToken:      *meshToken,
+		Transport:      *transport,
+		Addr:           *addr,
+		Endpoint:       *endpoint,
+		LogLevel:       *logLevel,
+		AuthToken:      *authToken,
+		EnvAuthToken:   os.Getenv("CELL_AUTH_TOKEN"),
+		InsecureNoAuth: *insecureNoAuth,
+		AllowOpenCtl:   *allowOpenCtl,
+	})
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "cell-mcp: invalid configuration: %v\n", err)
