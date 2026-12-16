@@ -110,16 +110,36 @@ func TestConcurrentAttachSameNameLeavesOneOrganelle(t *testing.T) {
 		wg.Wait()
 	}
 
+	// attachServerWithSource returns before the new organelle's supervisor has connected,
+	// and a replaced organelle's in-memory server session finishes closing only after Stop
+	// returns. So the open count can pass through 1 (the old session still closing, the new
+	// one not yet connected), then drop to 0, before it settles. Wait until the organelle in
+	// the map is healthy first: its transport is counted by then, so a session still closing
+	// keeps the count above 1, and a count of exactly 1 is final.
+	var (
+		got     int32
+		n       int
+		healthy bool
+	)
 	deadline := time.Now().Add(5 * time.Second)
-	for open.Load() != 1 && time.Now().Before(deadline) {
+	for {
+		c.mu.RLock()
+		n = len(c.organelles)
+		org := c.organelles["dup"]
+		c.mu.RUnlock()
+		healthy = org != nil && org.Status().State == StateHealthy
+		got = open.Load()
+		if (healthy && got == 1) || time.Now().After(deadline) {
+			break
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if got := open.Load(); got != 1 {
+	if !healthy {
+		t.Fatalf("organelle %q did not become healthy", "dup")
+	}
+	if got != 1 {
 		t.Fatalf("running organelles for one name = %d, want 1", got)
 	}
-	c.mu.RLock()
-	n := len(c.organelles)
-	c.mu.RUnlock()
 	if n != 1 {
 		t.Fatalf("organelles in map = %d, want 1", n)
 	}
