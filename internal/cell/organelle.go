@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +64,9 @@ type OrganelleStatus struct {
 // credentials, query strings and fragments are left out.
 func safeEndpoint(cfg config.ServerConfig) string {
 	if cfg.Transport == config.TransportStdio {
-		return filepath.Base(strings.TrimSpace(cfg.Command))
+		// Configs may use either separator whatever the host OS, so split on both.
+		cmd := strings.TrimSpace(cfg.Command)
+		return cmd[strings.LastIndexAny(cmd, `/\`)+1:]
 	}
 	u, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil || u.Host == "" {
