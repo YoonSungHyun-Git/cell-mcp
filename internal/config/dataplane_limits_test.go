@@ -40,3 +40,15 @@ func TestDataPlaneLimitRelationsAreValidated(t *testing.T) {
 		}
 	}
 }
+
+func TestDataPlaneSpillSwitchesDefaultOff(t *testing.T) {
+	cfg := config.Default()
+	cfg.ApplyDefaults()
+	if cfg.DataPlane.SpillStructured || cfg.DataPlane.SpillImages || cfg.DataPlane.ImageThresholdBytes != 0 {
+		t.Fatalf("spill switches must default off: %+v", cfg.DataPlane)
+	}
+	cfg.DataPlane.ImageThresholdBytes = -1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "image_threshold_bytes") {
+		t.Fatalf("negative image_threshold_bytes: err = %v", err)
+	}
+}

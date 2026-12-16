@@ -126,6 +126,17 @@ type DataPlaneConfig struct {
 	TTL            time.Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`                         // Handle expiration TTL (default 30m)
 	MaxResolveMB   int           `yaml:"max_resolve_mb,omitempty" json:"max_resolve_mb,omitempty"`   // Max MiB of handle data resolved into one tool call's arguments (default 64)
 	MaxPipeSteps   int           `yaml:"max_pipe_steps,omitempty" json:"max_pipe_steps,omitempty"`   // Max steps in one cell__ref_pipe call (default 16)
+
+	// SpillStructured also spills results of tools that declare an outputSchema. Off by default:
+	// a spilled result carries no structuredContent, which clients that validate structured
+	// output against the tool's outputSchema reject, so such results pass through unchanged.
+	SpillStructured bool `yaml:"spill_structured,omitempty" json:"spill_structured,omitempty"`
+	// SpillImages replaces large ImageContent with cell-ref:// handle cards. Off by default so
+	// multimodal clients receive images as ImageContent.
+	SpillImages bool `yaml:"spill_images,omitempty" json:"spill_images,omitempty"`
+	// ImageThresholdBytes is the image data size in bytes at which images spill when SpillImages is on
+	// (0 = use ThresholdBytes).
+	ImageThresholdBytes int `yaml:"image_threshold_bytes,omitempty" json:"image_threshold_bytes,omitempty"`
 }
 
 // validate checks the data plane limits against each other. Zero values mean "use the
@@ -138,6 +149,10 @@ func (d DataPlaneConfig) validate() error {
 	if d.ThresholdBytes > 0 && d.DiskSpillMB > 0 && int64(d.ThresholdBytes) >= int64(d.DiskSpillMB)<<20 {
 		return fmt.Errorf("dataplane.threshold_bytes (%d) must be smaller than dataplane.disk_spill_mb (%d MiB)",
 			d.ThresholdBytes, d.DiskSpillMB)
+	}
+	if d.ImageThresholdBytes < 0 {
+		return fmt.Errorf("dataplane.image_threshold_bytes (%d) must not be negative (0 uses dataplane.threshold_bytes)",
+			d.ImageThresholdBytes)
 	}
 	if d.ThresholdBytes > 0 && d.MaxMemoryMB > 0 && int64(d.ThresholdBytes) > int64(d.MaxMemoryMB)<<20 {
 		return fmt.Errorf("dataplane.threshold_bytes (%d) must not exceed dataplane.max_memory_mb (%d MiB)",

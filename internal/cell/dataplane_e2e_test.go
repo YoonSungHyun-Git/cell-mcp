@@ -339,6 +339,7 @@ func TestCellZeroCopyImageContentAndSafePipePlaceholders(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.DataPlane.ThresholdBytes = 1024
+	cfg.DataPlane.SpillImages = true // images pass through as ImageContent by default
 	cfg.Servers = []config.ServerConfig{
 		{Name: "media", Transport: config.TransportHTTP, URL: httpMedia.URL},
 	}

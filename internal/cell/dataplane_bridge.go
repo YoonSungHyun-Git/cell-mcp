@@ -125,15 +125,31 @@ func (c *Cell) resolveToolArgs(ctx context.Context, rawArgs json.RawMessage, inp
 
 // maybeSpillToolResult intercepts bulky downstream tool outputs (>= ThresholdBytes), stores
 // the lossless raw bytes in the Zero-Copy Data Plane, and returns a compact Handle Card to the LLM.
+//
+// Results of tools that declare an outputSchema pass through unchanged unless
+// dataplane.spill_structured is set: a spilled result has no structuredContent, which clients
+// that validate structured output reject. Images pass through as ImageContent unless
+// dataplane.spill_images is set.
 func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName string, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if c.dataPlane == nil || !c.dataPlane.Enabled() || res == nil || res.IsError {
 		return res
 	}
+	dpCfg := c.cfg.DataPlane
+	if !dpCfg.SpillStructured {
+		if entry, ok := c.reg.LookupTool(qualifiedToolName); ok && entry.Tool != nil && entry.Tool.OutputSchema != nil {
+			return res
+		}
+	}
 	store := c.store(ctx)
 	threshold := c.dataPlane.ThresholdBytes()
+	imageThreshold := threshold
+	if dpCfg.ImageThresholdBytes > 0 {
+		imageThreshold = dpCfg.ImageThresholdBytes
+	}
 
 	spilled := false
-	newContents := make([]mcp.Content, 0, len(res.Content))
+	var spilledTexts []string
+	newContents := make([]mcp.Content, 0, len(res.Content)+1)
 	for _, content := range res.Content {
 		switch cItem := content.(type) {
 		case *mcp.TextContent:
@@ -150,10 +166,11 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 			c.dataPlane.RecordSpillSavings(len(raw), len(card))
 
 			newContents = append(newContents, &mcp.TextContent{Text: card})
+			spilledTexts = append(spilledTexts, cItem.Text)
 			spilled = true
 
 		case *mcp.ImageContent:
-			if len(cItem.Data) < threshold {
+			if !dpCfg.SpillImages || len(cItem.Data) < imageThreshold {
 				newContents = append(newContents, content)
 				continue
 			}
@@ -173,6 +190,27 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 		}
 	}
 
+	// StructuredContent counts toward the threshold on its own: a large structured payload
+	// spills even when the text content is small. It is stored as a separate blob unless a
+	// spilled text item already holds the same JSON (the usual text serialization).
+	structured := res.StructuredContent
+	if structured != nil {
+		raw, err := json.Marshal(structured)
+		if err == nil && len(raw) >= threshold {
+			if !anySameJSON(spilledTexts, raw) {
+				blob, prof, err := store.PutWithProfile(qualifiedToolName, raw, "application/json")
+				if err != nil {
+					return spillRefusedResult(qualifiedToolName, err)
+				}
+				card := dataplane.BuildHandleCard(blob, prof)
+				c.dataPlane.RecordSpillSavings(len(raw), len(card))
+				newContents = append(newContents, &mcp.TextContent{Text: card})
+			}
+			structured = nil
+			spilled = true
+		}
+	}
+
 	if !spilled {
 		return res
 	}
@@ -180,9 +218,28 @@ func (c *Cell) maybeSpillToolResult(ctx context.Context, qualifiedToolName strin
 	return &mcp.CallToolResult{
 		Meta:    res.Meta,
 		Content: newContents,
-		// Omit bulky StructuredContent when spilled so the LLM receives only the compact Handle Card.
-		IsError: res.IsError,
+		// Small StructuredContent is kept; bulky StructuredContent was replaced by a Handle Card.
+		StructuredContent: structured,
+		IsError:           res.IsError,
 	}
+}
+
+// anySameJSON reports whether one of texts encodes the same JSON value as canonical, which
+// json.Marshal produced (sorted keys, no extra whitespace).
+func anySameJSON(texts []string, canonical []byte) bool {
+	for _, t := range texts {
+		if t == string(canonical) {
+			return true
+		}
+		var v any
+		if json.Unmarshal([]byte(t), &v) != nil {
+			continue
+		}
+		if again, err := json.Marshal(v); err == nil && string(again) == string(canonical) {
+			return true
+		}
+	}
+	return false
 }
 
 // spillRefusedResult replaces a result the data plane cannot hold. Passing it through
