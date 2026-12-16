@@ -50,6 +50,9 @@ func NewPortScanProvider(cfg config.PortScanConfig, selfCellID, selfAddr string,
 
 func (p *PortScanProvider) Name() string { return "portscan" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *PortScanProvider) Trust() config.TrustLevel { return config.TrustNetwork }
+
 func (p *PortScanProvider) Start(ctx context.Context) (<-chan Event, error) {
 	portSpecs := p.cfg.Ports
 	if len(portSpecs) == 0 && p.cfg.AutoLAN {

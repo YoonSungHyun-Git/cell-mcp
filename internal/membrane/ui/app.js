@@ -198,7 +198,7 @@ function serverRows() {
   const win = windowPair(WINDOW_S);
   return (s.organelles || []).map(o => {
     const row = {
-      name: o.name, state: knownState(o.state), tools: o.tool_count || 0, source: o.source || 'static',
+      name: o.name, state: knownState(o.state), tools: o.tool_count || 0, source: o.source || 'static', trust: o.trust || '',
       peer: !!o.is_peer, transport: o.transport, restarts: o.restarts || 0,
       resources: o.resource_count || 0, prompts: o.prompt_count || 0,
       synced: o.last_synced_at && !o.last_synced_at.startsWith('0001') ? Date.parse(o.last_synced_at) : 0,
@@ -691,6 +691,10 @@ function renderAccess() {
   if ((a.policy_deny || []).length) { if (policy.length) policy.push(' · '); policy.push('Deny ', ...codeList(a.policy_deny)); }
   if (policy.length) policy.push(' · ');
   policy.push('read-only ' + (a.policy_read_only ? 'on' : 'off'));
+  if (a.policy_min_trust) {
+    policy.push(' · minimum trust ' + a.policy_min_trust);
+    if ((a.policy_approved_servers || []).length) policy.push(' (approved ', ...codeList(a.policy_approved_servers), ')');
+  }
   const rows = [
     ['Listening', [h('code', 'mono', a.address || '?'), a.loopback ? ' · this machine only' : ' · reachable from the network']],
     ['Token', token],
@@ -735,7 +739,7 @@ function renderServerTables(rows) {
   document.querySelectorAll('[data-servers-table]').forEach(table => {
     const where = table.dataset.serversTable;
     const list = where === 'overview' ? shown.slice(0, OVERVIEW_ROWS) : shown;
-    const sig = list.map(r => [r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
+    const sig = list.map(r => [r.name, r.state, r.exhausted, r.tools, r.resources, r.source, r.trust, r.peer, r.rate === null ? null : Math.round(r.rate * 10), r.win, r.p95, r.nextRetry, r.sinceCalls, r.synced, r.lease, r.breaker.state, r.restarts]);
     if (!changed('tbl-' + where, [ui.filter, rows.length, sig])) return;
     table.replaceChildren();
     const thead = h('thead');
@@ -776,7 +780,7 @@ function renderServerTables(rows) {
       st.appendChild(stateNode(r.state));
       st.appendChild(stateDetail(r));
       tr.appendChild(st);
-      tr.appendChild(h('td', 'muted', r.source));
+      tr.appendChild(h('td', 'muted', r.trust ? r.source + ' · ' + r.trust : r.source));
       tr.appendChild(h('td', 'num', r.rate === null ? '–' : r.rate < 10 && r.rate > 0 ? r.rate.toFixed(1) : Charts.num(r.rate)));
       const errTd = h('td', 'num');
       if (r.win && r.win.calls) {

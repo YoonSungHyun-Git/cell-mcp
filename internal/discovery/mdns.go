@@ -50,6 +50,9 @@ func NewMDNSProvider(selfCellID string, meshCfg config.MeshConfig, transport mes
 
 func (p *MDNSProvider) Name() string { return "mdns" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *MDNSProvider) Trust() config.TrustLevel { return config.TrustNetwork }
+
 func (p *MDNSProvider) Start(ctx context.Context) (<-chan Event, error) {
 	ch := make(chan Event, 32)
 

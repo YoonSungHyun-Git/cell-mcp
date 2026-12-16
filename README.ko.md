@@ -56,7 +56,7 @@ cell-mcp는 MCP 클라이언트와 찾아낸 모든 MCP 서버 사이에 놓입�
 ### 3. 컨텍스트 최적화, 접근 제어 & 장애 격리
 - **적응형 라우팅 (`direct` / `auto` / `meta` / `semantic`)**: 도구 수가 임계치(기본 50개)를 넘으면 `auto` 모드가 자동으로 압축 모드로 전환합니다. `search_tools`, `execute_tool`은 상시 노출되어 새 MCP가 나중에 흡수돼도 클라이언트 재연결 없이 바로 검색·호출할 수 있습니다.
 - **Zero-Copy Data Plane**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(JSON AST 기반 `$prev` 체이닝), `cell__ref_list`를 기본 제공합니다. 중첩 JSON Schema(`anyOf`/`oneOf` 포함) 재귀 타입 추론, `ImageContent` 바이너리 핸들화, 대용량 블롭 디스크 스필(`disk_spill_mb`, `max_disk_mb`) 및 주기적 TTL 자동 정리를 지원합니다. 메모리나 디스크 상한보다 큰 결과 하나는 클라이언트로 넘기지 않고 도구 오류로 거부합니다. 도구 호출 한 번에 해석할 수 있는 핸들 데이터는 `max_resolve_mb`(기본 64), `cell__ref_pipe` 단계 수는 `max_pipe_steps`(기본 16)까지입니다.
-- **도구 접근 정책 (`policy`)**: `policy.allow`, `policy.deny` 글롭 패턴(예: `*__delete_*`)과 `policy.read_only`(`ReadOnlyHint` 강제)를 `tools/list`, `search_tools`, `bind_tools`, 직접 호출, `execute_tool`, `cell__ref_pipe` 전체 경로에 일관 적용합니다.
+- **도구 접근 정책 (`policy`)**: `policy.allow`, `policy.deny` 글롭 패턴(예: `*__delete_*`)과 `policy.read_only`(`ReadOnlyHint` 강제), `policy.min_trust`와 `policy.approved_servers`(네트워크에서 발견되거나 스스로 등록한 서버의 도구를 승인 전까지 숨김)를 `tools/list`, `search_tools`, `bind_tools`, 직접 호출, `execute_tool`, `cell__ref_pipe` 전체 경로에 일관 적용합니다.
 - **Organelle 감독자**: 하위 서버마다 독립 고루틴, 주기적 `Ping`, `CircuitBreaker`, 지수 백오프 재시작을 적용해 특정 서버 장애가 전체 세션으로 번지지 않도록 격리합니다.
 
 ---

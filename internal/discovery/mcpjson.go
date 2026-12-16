@@ -44,6 +44,9 @@ func NewMCPJSONProvider(paths []string, logger *slog.Logger) *MCPJSONProvider {
 
 func (p *MCPJSONProvider) Name() string { return "mcp-json" }
 
+// Trust reports the trust level of servers this provider finds.
+func (p *MCPJSONProvider) Trust() config.TrustLevel { return config.TrustLocal }
+
 func (p *MCPJSONProvider) Start(ctx context.Context) (<-chan Event, error) {
 	ch := make(chan Event, 32)
 	if len(p.paths) == 0 {

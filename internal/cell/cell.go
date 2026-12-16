@@ -46,6 +46,8 @@ type AccessStatus struct {
 	PolicyAllow                 []string `json:"policy_allow,omitempty"`
 	PolicyDeny                  []string `json:"policy_deny,omitempty"`
 	PolicyReadOnly              bool     `json:"policy_read_only"`
+	PolicyMinTrust              string   `json:"policy_min_trust,omitempty"`
+	PolicyApprovedServers       []string `json:"policy_approved_servers,omitempty"`
 	HiddenByPolicy              int      `json:"hidden_by_policy"`
 	MetaThreshold               int      `json:"meta_threshold"`
 }
@@ -187,6 +189,7 @@ func New(cfg *config.CellConfig, opts ...Option) (*Cell, error) {
 		opt(c)
 	}
 	c.reg = registry.New(registry.NewSemanticRouter(cfg.Routing.Mode, c.embedder))
+	c.policy.trustOf = c.serverTrust
 	c.dataPlane = dataplane.NewStore(dataplane.StoreConfig{
 		Enabled:         cfg.DataPlane.IsEnabled(),
 		ThresholdBytes:  cfg.DataPlane.ThresholdBytes,
@@ -306,8 +309,12 @@ func (c *Cell) Start(ctx context.Context) error {
 			c.Shutdown()
 			return fmt.Errorf("starting discovery provider %q: %w", p.Name(), err)
 		}
+		trust := config.TrustForSource(p.Name())
+		if tp, ok := p.(discovery.Trusted); ok {
+			trust = tp.Trust()
+		}
 		c.wg.Add(1)
-		go func(providerName string, ch <-chan discovery.Event) {
+		go func(trust config.TrustLevel, ch <-chan discovery.Event) {
 			defer c.wg.Done()
 			for {
 				select {
@@ -317,10 +324,12 @@ func (c *Cell) Start(ctx context.Context) error {
 					if !ok {
 						return
 					}
+					// The provider's level always wins over anything carried in the event.
+					ev.Server.Trust = trust
 					c.handleDiscoveryEvent(ev)
 				}
 			}
-		}(p.Name(), evCh)
+		}(trust, evCh)
 	}
 
 	c.wg.Add(1)
@@ -601,6 +610,15 @@ func (c *Cell) AttachServer(srvCfg config.ServerConfig) error {
 	return c.attachServerWithSource(srvCfg, "manual")
 }
 
+// serverTrust reports the trust level of an attached downstream server.
+func (c *Cell) serverTrust(name string) (config.TrustLevel, bool) {
+	org := c.getOrganelle(name)
+	if org == nil {
+		return "", false
+	}
+	return org.trust(), true
+}
+
 // lockServerName takes the per-name attach/detach lock and returns its unlock function.
 func (c *Cell) lockServerName(name string) func() {
 	v, _ := c.nameLocks.LoadOrStore(name, &sync.Mutex{})
@@ -615,6 +633,9 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 	}
 	if !srvCfg.IsEnabled() {
 		return nil
+	}
+	if srvCfg.Trust == "" {
+		srvCfg.Trust = config.TrustForSource(source)
 	}
 	defer c.lockServerName(srvCfg.Name)()
 
@@ -632,7 +653,7 @@ func (c *Cell) attachServerWithSource(srvCfg config.ServerConfig, source string)
 			return nil
 		}
 		// A source may only replace a same-named server it owns, or one from a less trusted source.
-		if existing.source != source && sourceTrustTier(source) <= sourceTrustTier(existing.source) {
+		if existing.source != source && srvCfg.Trust.Rank() <= existing.trust().Rank() {
 			owner := existing.source
 			c.mu.Unlock()
 			c.logger.Warn("rejected downstream server name conflict",
@@ -797,6 +818,8 @@ func (c *Cell) accessStatus() AccessStatus {
 		PolicyAllow:                 slices.Clone(c.cfg.Policy.Allow),
 		PolicyDeny:                  slices.Clone(c.cfg.Policy.Deny),
 		PolicyReadOnly:              c.cfg.Policy.ReadOnly,
+		PolicyMinTrust:              string(c.cfg.Policy.MinTrust),
+		PolicyApprovedServers:       slices.Clone(c.cfg.Policy.ApprovedServers),
 		HiddenByPolicy:              hidden,
 		MetaThreshold:               c.cfg.Routing.MetaThreshold,
 	}
@@ -1089,20 +1112,4 @@ func normalizeEndpointURL(raw string) string {
 	s = strings.TrimRight(s, "/")
 	s = strings.ReplaceAll(s, "://localhost:", "://127.0.0.1:")
 	return s
-}
-
-// sourceTrustTier ranks discovery sources. A server name owned by one source can only be
-// taken over by a strictly more trusted source, so network-discovered or self-registered
-// servers can never replace servers defined in local configuration.
-func sourceTrustTier(source string) int {
-	switch source {
-	case "static", "filewatch", "manual":
-		return 3 // operator configuration
-	case "mcp-json", "plugindir":
-		return 2 // local files
-	case "docker", "portscan", "mdns":
-		return 1 // network discovery
-	default:
-		return 0 // remote self-registration (register-api) and unknown sources
-	}
 }
