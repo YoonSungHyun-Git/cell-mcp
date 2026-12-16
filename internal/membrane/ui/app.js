@@ -2148,6 +2148,13 @@ $('toolList').addEventListener('click', ev => {
 });
 $('rToggleJson').addEventListener('click', toggleJson);
 $('attToggle').addEventListener('click', toggleAttention);
+$('authFix').addEventListener('click', ev => {
+  ev.stopPropagation(); // the document handler would close the popover again
+  window.scrollTo(0, 0);
+  const pop = $('tokenPop');
+  if (pop.classList.contains('hidden')) togglePopover($('btnToken'), pop);
+  $('authInput').focus();
+});
 $('actMore').addEventListener('click', () => { ui.eventsAll = !ui.eventsAll; renderActivity(); });
 $('rRun').addEventListener('click', runTool);
 $('rForm').addEventListener('keydown', ev => {

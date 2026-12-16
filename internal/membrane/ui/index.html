@@ -51,8 +51,10 @@
   </nav>
 </header>
 
-<div class="notice wrap hidden" id="authNotice" role="alert">
-  The gateway asked for a bearer token. Use <strong>Token</strong> at the top right to enter it.
+<!-- Floats so it never pushes the page down. -->
+<div class="notice hidden" id="authNotice" role="alert">
+  <span>The gateway asked for a bearer token.</span>
+  <button type="button" class="btn btn-small" id="authFix">Enter token</button>
 </div>
 
 <!-- Overview -->
