@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in cell-mcp does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems: do not file them here. Use the Security tab → "Report a vulnerability" (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `cell-mcp -version`.
+      placeholder: cell-mcp v1.6.4
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run it?
+      options: [Release binary, go install, Docker image, Built from source]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Command line and the relevant part of cell.yaml. Remove tokens and secrets.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Gateway output around the problem. Remove tokens and secrets.
+      render: text
