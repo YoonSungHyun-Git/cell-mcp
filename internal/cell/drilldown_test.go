@@ -158,7 +158,13 @@ func TestDashboardDrillDownData(t *testing.T) {
 		}
 		return p
 	}
+	// The organelle reports its tool count before the Cell's registry has absorbed the
+	// sync, so wait for the snapshot itself rather than racing it.
 	all := decode(c.SearchToolsSnapshot(ctx, membrane.ToolQuery{Limit: 5000}))
+	for deadline := time.Now().Add(10 * time.Second); len(all.Tools) < 81 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		all = decode(c.SearchToolsSnapshot(ctx, membrane.ToolQuery{Limit: 5000}))
+	}
 	if len(all.Tools) != 81 {
 		t.Fatalf("empty query must list every tool, got %d", len(all.Tools))
 	}
