@@ -87,7 +87,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 	}
 
 	// Wrap MCP endpoint with mesh loop detection + hop propagation and optional bearer auth.
-	protectedMCP := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config.AuthToken, mcpHandler))
+	protectedMCP := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config, mcpHandler))
 
 	endpoint := opts.Config.Endpoint
 	if endpoint == "" {
@@ -112,7 +112,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 	// at /sse on the same port so both modern and legacy MCP clients connect effortlessly.
 	if opts.Config.Transport == config.TransportHTTP && endpoint != "/sse" {
 		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return opts.Server }, nil)
-		protectedSSE := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config.AuthToken, sseHandler))
+		protectedSSE := withMeshLoopGuard(opts.CellID, opts.MaxHops, withBearerAuth(opts.Config, sseHandler))
 		mux.Handle("/sse", protectedSSE)
 		mux.Handle("/sse/", protectedSSE)
 	}
@@ -143,7 +143,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 	})
 
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !readAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -158,7 +158,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 	// Metrics history (ring buffer of periodic samples) for dashboard trend charts.
 	// ?window=<seconds> limits the result to recent samples.
 	mux.HandleFunc("/api/v1/metrics/history", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !readAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -185,7 +185,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Recent activity (breaker, reconnects, registrations, routing changes): GET /api/v1/events?window=<s>&limit=<n>
 	mux.HandleFunc("/api/v1/events", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !readAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -222,7 +222,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Active Network Self-Registration API: POST /api/v1/register, DELETE /api/v1/register/{name}
 	mux.HandleFunc("/api/v1/register", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !adminAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -267,7 +267,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 	})
 
 	mux.HandleFunc("/api/v1/register/", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !adminAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -305,7 +305,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Reconnect a server now instead of waiting out its backoff: POST /api/v1/servers/{name}/retry
 	mux.HandleFunc("POST /api/v1/servers/{name}/retry", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !adminAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -332,7 +332,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Unified Tool Catalog Search API (powers Dashboard & external inspectors).
 	mux.HandleFunc("/api/v1/tools", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !readAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -354,7 +354,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Recent failed tool calls with their full error text, for the dashboard drill-down.
 	mux.HandleFunc("/api/v1/errors", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !readAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -382,7 +382,7 @@ func BuildUpstreamHTTPHandler(opts UpstreamOptions) (http.Handler, error) {
 
 	// Live Tool Execution API (for Dashboard testing & REST bridges).
 	mux.HandleFunc("/api/v1/tools/call", func(w http.ResponseWriter, r *http.Request) {
-		if opts.Config.AuthToken != "" && !checkBearer(r, opts.Config.AuthToken) {
+		if !adminAuthorized(r, opts.Config) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -468,7 +468,7 @@ func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
 			"addr", ln.Addr().String(),
 			"endpoint", opts.Config.Endpoint,
 		)
-		if opts.Config.AuthToken == "" && isNonLoopbackAddr(ln.Addr().String()) {
+		if opts.Config.AuthToken == "" && opts.Config.PeerToken == "" && isNonLoopbackAddr(ln.Addr().String()) {
 			logger.Warn("HTTP gateway is exposed on a non-loopback address without auth_token (insecure_no_auth is set); anyone who can reach this address can use the gateway",
 				"addr", ln.Addr().String(),
 			)
@@ -498,12 +498,12 @@ func ServeUpstream(ctx context.Context, opts UpstreamOptions) error {
 	}
 }
 
-func withBearerAuth(token string, next http.Handler) http.Handler {
-	if token == "" {
+func withBearerAuth(cfg config.UpstreamConfig, next http.Handler) http.Handler {
+	if cfg.AuthToken == "" && cfg.PeerToken == "" {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !checkBearer(r, token) {
+		if !readAuthorized(r, cfg) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="cell-mcp"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -522,6 +522,32 @@ func isNonLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && !ip.IsLoopback()
+}
+
+// readAuthorized reports whether r may use the MCP endpoint and the read-only API.
+// Both the operator token (upstream.auth_token) and the mesh peer token
+// (mesh.auth_token, when mesh is enabled) are accepted. With neither configured the
+// listener is open, which ValidateExposure only allows on loopback.
+func readAuthorized(r *http.Request, cfg config.UpstreamConfig) bool {
+	if cfg.AuthToken == "" && cfg.PeerToken == "" {
+		return true
+	}
+	if cfg.AuthToken != "" && checkBearer(r, cfg.AuthToken) {
+		return true
+	}
+	return cfg.PeerToken != "" && checkBearer(r, cfg.PeerToken)
+}
+
+// adminAuthorized reports whether r may use state-changing control endpoints
+// (register, unregister, retry, tools/call). Only the operator token counts: the mesh
+// token is handed to every peer, so it must not grant control over this Cell.
+func adminAuthorized(r *http.Request, cfg config.UpstreamConfig) bool {
+	if cfg.AuthToken == "" {
+		// No operator token: controlAllowed decides (disabled unless explicitly opened),
+		// but a configured peer token still has to be presented.
+		return readAuthorized(r, cfg)
+	}
+	return checkBearer(r, cfg.AuthToken)
 }
 
 func checkBearer(r *http.Request, expected string) bool {

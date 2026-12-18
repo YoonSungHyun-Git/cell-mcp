@@ -12,7 +12,9 @@ upstream:
   transport: "http"
   address: "127.0.0.1:8080"
   endpoint: "/mcp"
-  # Optional bearer token (supports ${ENV_VAR} expansion)
+  # Operator bearer token for /mcp, the dashboard and the control API.
+  # ${ENV_VAR} references must be set: an unset variable is a startup error, not an
+  # empty token. Delete this line to run on loopback without a token.
   auth_token: "${CELL_AUTH_TOKEN}"
   # Extra Host header names accepted when bound to loopback (default: localhost, 127.0.0.1, ::1). ["*"] disables.
   allowed_hosts: []
@@ -105,7 +107,10 @@ mesh:
   enabled: false
   cluster: "default"         # Only peers in the same cluster form a mesh
   role: "peer"               # peer | hub (absorbs leaf/peer) | leaf (announces only)
-  auth_token: "${CELL_MESH_TOKEN}" # Shared secret for Bearer auth & HMAC-SHA256 mDNS proofs (required for mdns)
+  # Shared peer secret for Bearer auth between Cells & HMAC-SHA256 mDNS proofs (required for mdns).
+  # Keep it different from upstream.auth_token: it is sent to every peer and only grants
+  # /mcp and the read-only API, never the control API.
+  auth_token: "${CELL_MESH_TOKEN}"
   insecure_no_auth: false    # true accepts unauthenticated mDNS peers (unsafe)
   max_hops: 5                # Prevents transitive routing loops (X-Cell-Hops)
   mdns:
@@ -113,7 +118,7 @@ mesh:
     multicast_addr: "224.0.0.251:5353"
     announce_interval: 5s
     peer_ttl: 15s
-  # Optional explicit WAN / cross-subnet peer Cells (automatically inherit mesh.auth_token)
+  # Optional explicit WAN / cross-subnet peer Cells (use mesh.auth_token unless a peer sets its own auth_token)
   peers: []
     # - name: "cloud-hub"
     #   url: "http://10.0.0.5:8080/mcp"

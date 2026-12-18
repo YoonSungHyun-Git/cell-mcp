@@ -57,12 +57,55 @@ func TestValidateExposureRequiresMeshTokenForMDNS(t *testing.T) {
 		t.Fatalf("explicit insecure opt-in: %v", err)
 	}
 
-	cfg = exposureCfg(config.TransportHTTP, "127.0.0.1:8080", "shared")
+	cfg = exposureCfg(config.TransportHTTP, "127.0.0.1:8080", "admin")
 	cfg.Mesh.Enabled = true
 	cfg.Mesh.MDNS.Enabled = true
-	cfg.ApplyDefaults() // upstream token is inherited as mesh token
+	cfg.ApplyDefaults()
+	if err := cfg.ValidateExposure(); err == nil {
+		t.Fatal("mDNS must not inherit upstream.auth_token as its mesh token")
+	}
+	cfg.Mesh.AuthToken = "mesh"
 	if err := cfg.ValidateExposure(); err != nil {
-		t.Fatalf("mDNS with inherited token: %v", err)
+		t.Fatalf("mDNS with its own mesh token: %v", err)
+	}
+}
+
+func TestApplyDefaultsKeepsAdminAndMeshTokensApart(t *testing.T) {
+	cfg := exposureCfg(config.TransportHTTP, "127.0.0.1:8080", "admin")
+	cfg.Mesh.Enabled = true
+	cfg.ApplyDefaults()
+	if cfg.Mesh.AuthToken != "" {
+		t.Fatalf("mesh.auth_token = %q, want it left empty (not copied from upstream)", cfg.Mesh.AuthToken)
+	}
+
+	cfg = exposureCfg(config.TransportHTTP, "127.0.0.1:8080", "")
+	cfg.Mesh.Enabled = true
+	cfg.Mesh.AuthToken = "mesh"
+	cfg.ApplyDefaults()
+	if cfg.Upstream.AuthToken != "" {
+		t.Fatalf("upstream.auth_token = %q, want it left empty (not copied from mesh)", cfg.Upstream.AuthToken)
+	}
+}
+
+func TestValidateExposureRejectsPeersWithoutCredentials(t *testing.T) {
+	cfg := exposureCfg(config.TransportHTTP, "127.0.0.1:8080", "admin")
+	cfg.Mesh.Enabled = true
+	cfg.Mesh.Peers = []config.PeerConfig{{Name: "west", URL: "http://10.0.0.2:8080/mcp"}}
+	if err := cfg.ValidateExposure(); err == nil || !strings.Contains(err.Error(), "mesh.auth_token") {
+		t.Fatalf("peer without credentials: got %v, want an error naming mesh.auth_token", err)
+	}
+	cfg.Mesh.Peers[0].AuthToken = "peer-token"
+	if err := cfg.ValidateExposure(); err != nil {
+		t.Fatalf("peer with its own token: %v", err)
+	}
+}
+
+func TestValidateExposureAllowsNonLoopbackWithMeshTokenOnly(t *testing.T) {
+	cfg := exposureCfg(config.TransportHTTP, "0.0.0.0:8080", "")
+	cfg.Mesh.Enabled = true
+	cfg.Mesh.AuthToken = "mesh"
+	if err := cfg.ValidateExposure(); err != nil {
+		t.Fatalf("non-loopback with mesh token: %v", err)
 	}
 }
 
@@ -88,5 +131,30 @@ func TestAutoGatewayDoesNotEnableNetworkDiscovery(t *testing.T) {
 	}
 	if err := cfg.ValidateExposure(); err != nil {
 		t.Errorf("default -auto config must be valid without a token: %v", err)
+	}
+}
+
+func TestParseRejectsTokenFromUnsetEnvVar(t *testing.T) {
+	t.Setenv("CELL_TEST_SET_TOKEN", "from-env")
+	cfg, err := config.Parse([]byte("upstream:\n  auth_token: \"${CELL_TEST_SET_TOKEN}\"\n"))
+	if err != nil {
+		t.Fatalf("set variable: %v", err)
+	}
+	if cfg.Upstream.AuthToken != "from-env" {
+		t.Fatalf("auth_token = %q, want the expanded value", cfg.Upstream.AuthToken)
+	}
+
+	_, err = config.Parse([]byte("upstream:\n  auth_token: \"${CELL_TEST_UNSET_TOKEN_9F2}\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "CELL_TEST_UNSET_TOKEN_9F2") {
+		t.Fatalf("unset variable: got %v, want an error naming the variable", err)
+	}
+}
+
+func TestParseIgnoresUnsetMeshTokenWhenMeshIsOff(t *testing.T) {
+	if _, err := config.Parse([]byte("mesh:\n  enabled: false\n  auth_token: \"${CELL_TEST_UNSET_MESH_7Q}\"\n")); err != nil {
+		t.Fatalf("mesh off: %v", err)
+	}
+	if _, err := config.Parse([]byte("mesh:\n  enabled: true\n  auth_token: \"${CELL_TEST_UNSET_MESH_7Q}\"\n")); err == nil {
+		t.Fatal("mesh on with unset token variable: want an error")
 	}
 }
