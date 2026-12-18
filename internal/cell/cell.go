@@ -569,8 +569,12 @@ func (c *Cell) InvokeTool(ctx context.Context, qualifiedName string, args json.R
 
 // UpstreamOptions builds the full membrane.UpstreamOptions wired to this Cell's control plane.
 func (c *Cell) UpstreamOptions(ctx context.Context) membrane.UpstreamOptions {
+	upCfg := c.cfg.Upstream
+	if c.cfg.Mesh.Enabled {
+		upCfg.PeerToken = c.cfg.Mesh.AuthToken
+	}
 	return membrane.UpstreamOptions{
-		Config:          c.cfg.Upstream,
+		Config:          upCfg,
 		CellID:          c.cfg.Cell.ID,
 		MaxHops:         c.cfg.Mesh.MaxHops,
 		Server:          c.server,
@@ -943,6 +947,12 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 	c.reg.ReplaceServerToolsWithTags(serverName, tags, tools)
 	c.reconcileExposedTools()
 
+	if err := c.policy.CheckResource(serverName); err != nil {
+		if len(resources) > 0 {
+			c.logger.Info("not exposing downstream resources", "server", serverName, "count", len(resources), "reason", err.Error())
+		}
+		resources = nil
+	}
 	resDelta := c.reg.ReplaceServerResources(serverName, resources)
 	if len(resDelta.Removed) > 0 {
 		c.server.RemoveResources(resDelta.Removed...)
@@ -954,6 +964,7 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 		})
 	}
 
+	prompts = c.filterAllowedPrompts(serverName, prompts)
 	promptDelta := c.reg.ReplaceServerPrompts(serverName, prompts)
 	if len(promptDelta.Removed) > 0 {
 		c.server.RemovePrompts(promptDelta.Removed...)
@@ -964,6 +975,27 @@ func (c *Cell) onOrganelleSync(serverName string, tools []*mcp.Tool, resources [
 			return c.routePromptGet(ctx, e.QualifiedName, req)
 		})
 	}
+}
+
+// filterAllowedPrompts drops prompts that policy hides (server below min_trust, or a
+// deny rule matching the qualified prompt name).
+func (c *Cell) filterAllowedPrompts(serverName string, prompts []*mcp.Prompt) []*mcp.Prompt {
+	out := prompts[:0:0]
+	hidden := 0
+	for _, p := range prompts {
+		if p == nil {
+			continue
+		}
+		if c.policy.CheckPrompt(serverName, protocol.QualifyPrompt(serverName, p.Name)) != nil {
+			hidden++
+			continue
+		}
+		out = append(out, p)
+	}
+	if hidden > 0 {
+		c.logger.Info("not exposing downstream prompts blocked by policy", "server", serverName, "count", hidden)
+	}
+	return out
 }
 
 // validToolNameRe bounds downstream tool names to a conservative character set
@@ -1055,7 +1087,7 @@ func (c *Cell) routeToolCall(ctx context.Context, qualifiedName string, req *mcp
 
 func (c *Cell) routeResourceRead(ctx context.Context, qualifiedURI string, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 	entry, ok := c.reg.LookupResource(qualifiedURI)
-	if !ok {
+	if !ok || c.policy.CheckResource(entry.ServerName) != nil {
 		return nil, mcp.ResourceNotFoundError(qualifiedURI)
 	}
 	org := c.getOrganelle(entry.ServerName)
@@ -1092,6 +1124,9 @@ func (c *Cell) routePromptGet(ctx context.Context, qualifiedName string, req *mc
 	entry, ok := c.reg.LookupPrompt(qualifiedName)
 	if !ok {
 		return nil, fmt.Errorf("prompt %q is currently unavailable", qualifiedName)
+	}
+	if err := c.policy.CheckPrompt(entry.ServerName, qualifiedName); err != nil {
+		return nil, err
 	}
 	org := c.getOrganelle(entry.ServerName)
 	if org == nil {

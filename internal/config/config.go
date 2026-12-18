@@ -262,6 +262,10 @@ type UpstreamConfig struct {
 	Address   string        `yaml:"address" json:"address"`
 	Endpoint  string        `yaml:"endpoint" json:"endpoint"`
 	AuthToken string        `yaml:"auth_token" json:"auth_token"`
+	// PeerToken is the mesh token (mesh.auth_token) accepted from peer Cells when mesh
+	// is enabled. It grants the MCP endpoint and read-only API, never the control API.
+	// It is filled in at runtime and never read from or written to config files.
+	PeerToken string `yaml:"-" json:"-"`
 
 	// AllowedHosts restricts accepted HTTP Host header names (port ignored) to block DNS rebinding.
 	// Empty means: loopback names only when bound to a loopback address, no restriction otherwise.
@@ -469,7 +473,9 @@ func Parse(data []byte) (*CellConfig, error) {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 	cfg.ApplyDefaults()
-	cfg.ExpandEnv()
+	if err := cfg.ExpandEnv(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -605,12 +611,9 @@ func (c *CellConfig) ApplyDefaults() {
 	if c.Mesh.MDNS.PeerTTL <= 0 {
 		c.Mesh.MDNS.PeerTTL = c.Mesh.MDNS.AnnounceInterval * 3
 	}
-	if c.Mesh.AuthToken == "" && c.Upstream.AuthToken != "" {
-		c.Mesh.AuthToken = c.Upstream.AuthToken
-	}
-	if c.Mesh.Enabled && c.Upstream.AuthToken == "" && c.Mesh.AuthToken != "" {
-		c.Upstream.AuthToken = c.Mesh.AuthToken
-	}
+	// upstream.auth_token and mesh.auth_token are deliberately not copied into each
+	// other: the mesh token is sent to every peer, so it must not double as the
+	// operator token that controls this Cell.
 }
 
 // EnableAutoGateway configures a zero-config local auto-absorption MCP gateway:
@@ -648,14 +651,25 @@ func DefaultMCPScanPorts() []string {
 }
 
 // ExpandEnv expands ${VAR} references in secrets, URLs, and child env maps.
-func (c *CellConfig) ExpandEnv() {
-	c.Upstream.AuthToken = os.ExpandEnv(c.Upstream.AuthToken)
-	c.Mesh.AuthToken = os.ExpandEnv(c.Mesh.AuthToken)
+//
+// Token fields are strict: a token that references an unset environment variable is an
+// error instead of silently expanding to "", because an empty upstream.auth_token turns
+// authentication off.
+func (c *CellConfig) ExpandEnv() error {
+	var missing []string
+	// Mesh tokens only matter when mesh is on; an example config that references
+	// ${CELL_MESH_TOKEN} must still load with mesh disabled.
+	meshMissing := &missing
+	if !c.Mesh.Enabled {
+		meshMissing = new([]string)
+	}
+	c.Upstream.AuthToken = expandSecret("upstream.auth_token", c.Upstream.AuthToken, &missing)
+	c.Mesh.AuthToken = expandSecret("mesh.auth_token", c.Mesh.AuthToken, meshMissing)
 	c.Mesh.MDNS.AdvertiseHost = os.ExpandEnv(c.Mesh.MDNS.AdvertiseHost)
 	for i := range c.Mesh.Peers {
 		peer := &c.Mesh.Peers[i]
 		peer.URL = os.ExpandEnv(peer.URL)
-		peer.AuthToken = os.ExpandEnv(peer.AuthToken)
+		peer.AuthToken = expandSecret(fmt.Sprintf("mesh.peers[%d].auth_token", i), peer.AuthToken, meshMissing)
 		for k, v := range peer.Headers {
 			peer.Headers[k] = os.ExpandEnv(v)
 		}
@@ -679,6 +693,22 @@ func (c *CellConfig) ExpandEnv() {
 			srv.Headers[k] = os.ExpandEnv(v)
 		}
 	}
+	if len(missing) > 0 {
+		return fmt.Errorf("environment variable not set for %s: export it, or remove the reference to run without that token", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// expandSecret expands ${VAR} / $VAR references in a token field and records every
+// referenced variable that is unset (an empty value that is set counts as set).
+func expandSecret(field, value string, missing *[]string) string {
+	return os.Expand(value, func(name string) string {
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			*missing = append(*missing, fmt.Sprintf("%s (${%s})", field, name))
+		}
+		return v
+	})
 }
 
 // Validate checks all configuration invariants.
@@ -706,6 +736,15 @@ func (c *CellConfig) Validate() error {
 	}
 	if c.Policy.MinTrust != "" && !c.Policy.MinTrust.Valid() {
 		return fmt.Errorf("unsupported policy.min_trust %q (expected operator, local, network, or registered)", c.Policy.MinTrust)
+	}
+	if err := ValidateToolPatterns("policy.allow", c.Policy.Allow); err != nil {
+		return err
+	}
+	if err := ValidateToolPatterns("policy.deny", c.Policy.Deny); err != nil {
+		return err
+	}
+	if err := ValidateToolPatterns("routing.always_expose", c.Routing.AlwaysExpose); err != nil {
+		return err
 	}
 
 	seen := make(map[string]struct{}, len(c.Servers)+len(c.Mesh.Peers))
@@ -738,13 +777,21 @@ func (c *CellConfig) Validate() error {
 //   - mDNS peer discovery requires mesh.auth_token
 //     (opt out with mesh.insecure_no_auth / -insecure-no-auth).
 func (c *CellConfig) ValidateExposure() error {
-	if c.Upstream.Transport != TransportStdio && c.Upstream.AuthToken == "" &&
+	peerAuth := c.Mesh.Enabled && c.Mesh.AuthToken != ""
+	if c.Upstream.Transport != TransportStdio && c.Upstream.AuthToken == "" && !peerAuth &&
 		!c.Upstream.InsecureNoAuth && !IsLoopbackAddress(c.Upstream.Address) {
 		return fmt.Errorf("refusing to serve %s on non-loopback address %q without upstream.auth_token: set auth_token (or -auth-token / CELL_AUTH_TOKEN), bind to 127.0.0.1, or pass -insecure-no-auth",
 			c.Upstream.Transport, c.Upstream.Address)
 	}
 	if c.Mesh.Enabled && c.Mesh.MDNS.Enabled && c.Mesh.AuthToken == "" && !c.Mesh.InsecureNoAuth {
-		return fmt.Errorf("mDNS peer discovery requires mesh.auth_token (or -mesh-token / -auth-token); pass -insecure-no-auth to accept unauthenticated LAN peers")
+		return fmt.Errorf("mDNS peer discovery requires mesh.auth_token (or -mesh-token); pass -insecure-no-auth to accept unauthenticated LAN peers")
+	}
+	if c.Mesh.Enabled && c.Mesh.AuthToken == "" && c.Upstream.AuthToken != "" && !c.Mesh.InsecureNoAuth {
+		for _, peer := range c.Mesh.Peers {
+			if peer.AuthToken == "" && peer.Headers["Authorization"] == "" {
+				return fmt.Errorf("mesh peer %q has no credentials: upstream.auth_token is no longer shared with peers, so set mesh.auth_token (or -mesh-token) to the token your peers accept", peer.Name)
+			}
+		}
 	}
 	return nil
 }

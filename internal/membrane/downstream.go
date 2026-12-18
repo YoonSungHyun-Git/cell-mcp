@@ -130,7 +130,27 @@ func buildHTTPClient(headers map[string]string, cellID string) *http.Client {
 			headers: copied,
 			cellID:  cellID,
 		},
+		CheckRedirect: sameOriginRedirect,
 	}
+}
+
+// maxDownstreamRedirects caps redirect chains followed for a downstream server.
+const maxDownstreamRedirects = 5
+
+// sameOriginRedirect only follows redirects that stay on the scheme and host of the
+// original request. headerRoundTripper adds the configured headers (which usually carry
+// a bearer token) to every request it sends, so following a redirect to another origin
+// would hand that token to a host the operator never configured.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxDownstreamRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxDownstreamRedirects)
+	}
+	orig := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+		return fmt.Errorf("refusing redirect from %s://%s to another origin %s://%s",
+			orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
+	}
+	return nil
 }
 
 type headerRoundTripper struct {

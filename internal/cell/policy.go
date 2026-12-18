@@ -52,15 +52,57 @@ func (p *toolPolicy) checkTrust(qualifiedName string) error {
 		return nil
 	}
 	server, _, ok := protocol.SplitTool(qualifiedName)
-	if !ok || slices.Contains(p.cfg.ApprovedServers, server) {
+	if !ok {
+		return nil
+	}
+	if err := p.CheckServerTrust(server); err != nil {
+		return fmt.Errorf("tool %q is hidden by policy: %w", qualifiedName, err)
+	}
+	return nil
+}
+
+// CheckServerTrust reports whether a downstream server meets policy.min_trust (or is
+// listed in policy.approved_servers). It gates everything a server exposes: tools,
+// resources and prompts.
+func (p *toolPolicy) CheckServerTrust(server string) error {
+	if p == nil || p.cfg.MinTrust == "" || p.trustOf == nil {
+		return nil
+	}
+	if slices.Contains(p.cfg.ApprovedServers, server) {
 		return nil
 	}
 	trust, known := p.trustOf(server)
 	if !known || trust.Rank() >= p.cfg.MinTrust.Rank() {
 		return nil
 	}
-	return fmt.Errorf("tool %q is hidden by policy: server %q has trust %q, below min_trust %q (add it to policy.approved_servers to allow it)",
-		qualifiedName, server, trust, p.cfg.MinTrust)
+	return fmt.Errorf("server %q has trust %q, below min_trust %q (add it to policy.approved_servers to allow it)",
+		server, trust, p.cfg.MinTrust)
+}
+
+// CheckResource reports whether a downstream server's resources may be listed and read.
+// Resources are gated by server trust; tool allow/deny globs name tools, not URIs.
+func (p *toolPolicy) CheckResource(server string) error {
+	if err := p.CheckServerTrust(server); err != nil {
+		return fmt.Errorf("resources are hidden by policy: %w", err)
+	}
+	return nil
+}
+
+// CheckPrompt reports whether a qualified prompt ({server}__{prompt}) may be listed and
+// fetched. Prompts are gated by server trust and by policy.deny, so a rule such as
+// "github__*" hides a server's prompts as well as its tools. policy.allow is a tool
+// allowlist and does not hide prompts.
+func (p *toolPolicy) CheckPrompt(server, qualifiedName string) error {
+	if p == nil {
+		return nil
+	}
+	if err := p.CheckServerTrust(server); err != nil {
+		return fmt.Errorf("prompt %q is hidden by policy: %w", qualifiedName, err)
+	}
+	if len(p.cfg.Deny) > 0 && matchesAnyPattern(qualifiedName, p.cfg.Deny) {
+		return fmt.Errorf("prompt %q is blocked by policy (deny rule)", qualifiedName)
+	}
+	return nil
 }
 
 // Allowed reports whether a tool is permitted by the active policy.
