@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 
@@ -455,13 +454,7 @@ func (c *Cell) clientToolCountSnapshot() int {
 
 func matchesAnyPattern(name string, patterns []string) bool {
 	for _, pat := range patterns {
-		if pat == "" {
-			continue
-		}
-		if pat == name {
-			return true
-		}
-		if ok, err := path.Match(pat, name); err == nil && ok {
+		if config.MatchToolPattern(pat, name) {
 			return true
 		}
 	}
