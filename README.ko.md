@@ -35,7 +35,7 @@ cell-mcp는 MCP 클라이언트와 찾아낸 모든 MCP 서버 사이에 놓입�
 ## 주요 기능
 
 ### 1. 자동 흡수 (Auto-Discovery)
-- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, `-auto-lan`을 지정하면 같은 네트워크의 IPv4 `/24` 대역도 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다.
+- **로컬 + LAN 포트 스캔**: 로컬호스트(`127.0.0.1`)는 3초 주기로 빠르게 스캔하고, `-auto-lan`을 지정하면 같은 네트워크의 IPv4 `/24` 대역도 별도 백그라운드 루프로 스캔합니다. `initialize` 응답의 `serverInfo.name`을 파싱해 네임스페이스를 자동 부여하며, 여러 Provider가 같은 원격 URL을 발견해도 중복 연결하지 않습니다. 기본 포트는 `3000-3005`, `8000-8005`, `8080-8090`, `9000-9005`, `18080-18085`이며 `discovery.port_scan.ports`로 바꿀 수 있습니다.
 - **Docker 무라벨 프로빙, `/events` 스트림 & WSL 지원**: Unix 소켓/HTTP 연결 시 Docker Engine `/events`(`start`/`stop`/`die`) 스트림을 구독해 컨테이너 기동·종료를 즉시 반영합니다(CLI 환경에서는 주기 폴링으로 자동 폴백). `cell.mcp.enable=true` 라벨 없이 떠 있는 일반 MCP 컨테이너도 공개 포트를 자동 프로빙하며(DB/SSH 등 인프라 포트는 스킵), Windows에서는 `-docker-host wsl://Ubuntu`로 WSL 내부 네이티브 `dockerd` 컨테이너까지 스캔하고 `docker exec -i` 연결도 지원합니다.
 - **셀프 등록 API**: `POST /api/v1/register`(원격 `http`/`sse`만 허용, RCE 방지를 위해 `stdio` 차단, TTL 하트비트 지원), `DELETE /api/v1/register/{name}`으로 임의 포트·경로·인증 토큰 서버를 동적 등록/해제합니다. `auth_token`이 필요합니다([보안 기본값](#보안-기본값) 참고).
 - **파일 / 플러그인 / `mcp.json` 감시**: `cell.yaml` 핫리로드, 플러그인 폴더 내 매니페스트·실행 파일 감시, 기존 Claude/Cursor/VS Code의 `{"mcpServers": {...}}` JSON 자동 임포트를 지원합니다.
@@ -57,7 +57,7 @@ cell-mcp는 MCP 클라이언트와 찾아낸 모든 MCP 서버 사이에 놓입�
 - `/status`에는 응답시간 히스토그램, 고정 버킷으로 추정한 p50/p95/p99, 서버별 합계가 포함됩니다. `GET /api/v1/metrics/history[?window=<초>]`는 10초 간격 샘플을 최대 1시간 분량 돌려줍니다. 샘플은 메모리에만 있어 재시작하면 초기화됩니다. 둘 다 다른 API와 같은 Bearer 토큰을 씁니다.
 
 ### 3. 컨텍스트 최적화, 접근 제어 & 장애 격리
-- **적응형 라우팅 (`direct` / `auto` / `meta` / `semantic`)**: 도구 수가 임계치(기본 50개)를 넘으면 `auto` 모드가 자동으로 압축 모드로 전환합니다. `search_tools`, `execute_tool`은 상시 노출되어 새 MCP가 나중에 흡수돼도 클라이언트 재연결 없이 바로 검색·호출할 수 있습니다.
+- **적응형 라우팅 (`direct` / `auto` / `meta` / `semantic`)**: 도구 수가 임계치(기본 50개)를 넘으면 `auto` 모드가 자동으로 압축 모드로 전환합니다. `search_tools`, `execute_tool`은 상시 노출되어 새 MCP가 나중에 흡수돼도 클라이언트 재연결 없이 바로 검색·호출할 수 있습니다. `semantic`은 현재 `meta`와 같게 동작합니다. `search_tools`는 모든 모드에서 같은 내장 BM25·문자 n-gram 순위를 쓰고, 벡터 임베딩 확장 지점은 아직 설정과 연결되지 않았습니다(실험적).
 - **Zero-Copy Data Plane**: `cell__ref_inspect`(페이지네이션/JSONPath/grep), `cell__ref_transform`(필터/정렬/프로젝션/limit), `cell__ref_pipe`(JSON AST 기반 `$prev` 체이닝), `cell__ref_list`를 기본 제공합니다. 중첩 JSON Schema(`anyOf`/`oneOf` 포함) 재귀 타입 추론, `ImageContent` 바이너리 핸들화, 대용량 블롭 디스크 스필(`disk_spill_mb`, `max_disk_mb`) 및 주기적 TTL 자동 정리를 지원합니다. 메모리나 디스크 상한보다 큰 결과 하나는 클라이언트로 넘기지 않고 도구 오류로 거부합니다. 도구 호출 한 번에 해석할 수 있는 핸들 데이터는 `max_resolve_mb`(기본 64), `cell__ref_pipe` 단계 수는 `max_pipe_steps`(기본 16)까지입니다. 핸들 카드에는 `structuredContent`가 없어 구조화 출력을 검증하는 클라이언트가 거부하므로, `outputSchema`를 선언한 도구의 결과는 스필하지 않습니다. 그래도 스필하려면 `spill_structured: true`를 지정합니다. 큰 `structuredContent`는 그것만으로도 `threshold_bytes` 판단에 들어갑니다. 이미지는 멀티모달 클라이언트가 볼 수 있도록 `ImageContent` 그대로 전달합니다. `spill_images: true`이면 큰 이미지를 핸들 카드로 바꾸며, 이미지 전용 기준은 `image_threshold_bytes`(기본값: `threshold_bytes`)로 정합니다. `cell__ref_pipe`는 단계 사이에서 이미지를 계속 데이터 플레인으로 넘깁니다.
 - **도구 접근 정책 (`policy`)**: `policy.allow`, `policy.deny` 글롭 패턴(예: `*__delete_*`)과 `policy.read_only`(`ReadOnlyHint` 강제), `policy.min_trust`와 `policy.approved_servers`(네트워크에서 발견되거나 스스로 등록한 서버의 도구를 승인 전까지 숨김)를 `tools/list`, `search_tools`, `bind_tools`, 직접 호출, `execute_tool`, `cell__ref_pipe` 전체 경로에 일관 적용합니다. 글롭은 전체 이름에 적용되므로 `*`는 `/`가 들어간 도구 이름도 포함합니다. `min_trust`는 서버의 리소스와 프롬프트도 숨기고, `deny` 규칙은 프롬프트 이름(`{server}__{prompt}`)에도 적용됩니다.
 - **Organelle 감독자**: 하위 서버마다 독립 고루틴, 주기적 `Ping`, `CircuitBreaker`, 지수 백오프 재시작을 적용해 특정 서버 장애가 전체 세션으로 번지지 않도록 격리합니다.
@@ -122,7 +122,7 @@ go build -o bin/mock-mcp ./cmd/mock-mcp
 go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
-버전을 고정하려면 `latest` 대신 릴리스 태그를 씁니다(예: `@v1.6.1`).
+버전을 고정하려면 `latest` 대신 릴리스 태그를 씁니다(예: `@v1.6.4`).
 
 ### Docker 실행
 
@@ -132,7 +132,7 @@ v1.5.1부터 릴리스할 때마다 멀티 아키텍처 이미지(linux/amd64, l
 docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
 ```
 
-`latest`는 가장 최신 릴리스를 가리킵니다. 버전을 고정하려면 릴리스 태그를 쓰며, 앞에 `v`가 붙습니다(`:1.6.1`이 아니라 `:v1.6.1`). 태그 목록은 [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) 페이지에 있습니다.
+`latest`는 가장 최신 릴리스를 가리킵니다. 버전을 고정하려면 릴리스 태그를 쓰며, 앞에 `v`가 붙습니다(`:1.6.4`가 아니라 `:v1.6.4`). 태그 목록은 [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) 페이지에 있습니다.
 
 직접 빌드하려면:
 
@@ -161,6 +161,8 @@ docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 
 ### 설정 파일 기반 실행
 
+`configs/cell.example.yaml`은 토큰을 `${CELL_AUTH_TOKEN}`에서 읽습니다. v1.6.4부터는 변수가 없으면 인증이 꺼지는 대신 시작이 멈추므로, 먼저 변수를 설정하거나 `auth_token` 줄을 지웁니다.
+
 ```bash
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport http -addr 127.0.0.1:8080
 
@@ -168,17 +170,49 @@ docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport stdio
 ```
 
-### 클라이언트 연결 (`mcp_config.json`)
+### 클라이언트 연결
+
+게이트웨이는 `http://127.0.0.1:8080/mcp`에서 Streamable HTTP를, `/sse`에서 레거시 SSE를 제공합니다. `upstream.auth_token`을 설정했다면 모든 클라이언트가 `Authorization: Bearer <토큰>`을 보내야 합니다.
+
+**Claude Code**
+
+```bash
+# 토큰 없이 (루프백 전용)
+claude mcp add --transport http cell-mcp http://127.0.0.1:8080/mcp
+
+# 토큰 사용
+claude mcp add --transport http cell-mcp http://127.0.0.1:8080/mcp --header "Authorization: Bearer $CELL_AUTH_TOKEN"
+```
+
+**Claude Desktop** (`claude_desktop_config.json`): Desktop은 로컬 서버를 stdio로 실행하므로 cell-mcp를 stdio 모드로 띄웁니다. 이때도 HTTP 게이트웨이와 똑같이 서버를 찾아 흡수합니다.
 
 ```json
 {
   "mcpServers": {
     "cell-mcp": {
-      "url": "http://127.0.0.1:8080/mcp"
+      "command": "/path/to/cell-mcp",
+      "args": ["-auto", "-transport", "stdio"]
     }
   }
 }
 ```
+
+이미 떠 있는 HTTP 게이트웨이 하나를 Desktop과 다른 클라이언트가 함께 쓰려면, Desktop 설정에서 원격(사용자 지정) 커넥터로 `/mcp` URL을 추가합니다.
+
+**Cursor 등 `mcpServers` JSON을 읽는 클라이언트**
+
+```json
+{
+  "mcpServers": {
+    "cell-mcp": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer <토큰>" }
+    }
+  }
+}
+```
+
+토큰을 설정하지 않았다면 `headers`는 뺍니다. `http://127.0.0.1:8080/` 대시보드도 같은 토큰을 묻습니다.
 
 ### 로컬 데모 테스트
 
@@ -196,3 +230,12 @@ docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me cell-mcp
 go vet ./...
 go test -count=1 -v ./...
 ```
+
+---
+
+## 기여, 보안, 라이선스
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): 브랜치 흐름, 커밋 규칙, 검사 항목.
+- [SECURITY.md](SECURITY.md): 취약점은 공개 이슈가 아니라 비공개로 제보해 주세요.
+- [CHANGELOG.md](CHANGELOG.md), [docs/deploy.ko.md](docs/deploy.ko.md): 릴리스 기록, 서비스로 실행하기, 업그레이드.
+- [MIT 라이선스](LICENSE)로 배포합니다.

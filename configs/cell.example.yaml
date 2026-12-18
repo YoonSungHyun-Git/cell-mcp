@@ -1,4 +1,4 @@
-# Cell-MCP Configuration Example (Phase 1 Core + Phase 2-4 Extension Hooks)
+# cell-mcp configuration example
 cell:
   id: "cell-local-01"
   name: "local-cell-hub"
@@ -38,9 +38,9 @@ health:
     max_backoff: 60s
     max_retries: 0 # 0 = unlimited self-healing
 
-# Metabolism / Semantic Routing (Phase 3 Context Window Optimization)
+# Routing and context-window optimization
 routing:
-  # Supported: "direct" | "auto" (switches to meta when tools > meta_threshold) | "meta" | "semantic"
+  # Supported: "direct" | "auto" (switches to meta when tools > meta_threshold) | "meta" | "semantic" (experimental: currently behaves like "meta")
   mode: "auto"
   meta_threshold: 50
   top_k: 10
@@ -83,7 +83,7 @@ dataplane:
   spill_images: false   # Images reach clients as ImageContent; true turns large images into cell-ref:// handle cards
   image_threshold_bytes: 0 # Image size that spills when spill_images is true (0 = threshold_bytes)
 
-# Sensory Organs (Phase 2 Auto-Discovery & Phase 4 mDNS)
+# Discovery (local, Docker, plugin dirs, mcp.json and mDNS)
 discovery:
   watch_config: true # Hot-reload this config file on edit without restarting unchanged servers
   plugin_dirs:
@@ -102,7 +102,7 @@ discovery:
     scan_interval: 15s
     probe_timeout: 1500ms
 
-# P2P Swarm Mesh (Phase 4 Zero-Config LAN mDNS + Authenticated WAN Peering)
+# Mesh: peering between cells (LAN mDNS and explicit WAN peers)
 mesh:
   enabled: false
   cluster: "default"         # Only peers in the same cluster form a mesh

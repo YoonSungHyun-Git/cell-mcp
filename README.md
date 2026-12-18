@@ -35,7 +35,7 @@ See [docs/architecture.md](docs/architecture.md) for the system diagram, the dat
 ## Features
 
 ### Auto-Discovery
-- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and, with `-auto-lan`, local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers.
+- **Local + LAN Scanner**: Probes `127.0.0.1` on a fast 3-second loop and, with `-auto-lan`, local IPv4 `/24` subnets in a separate background loop. Extracts real server names from the MCP `initialize` response (`serverInfo.name`) and deduplicates identical remote URLs across providers. Default ports: `3000-3005`, `8000-8005`, `8080-8090`, `9000-9005`, `18080-18085`; change them with `discovery.port_scan.ports`.
 - **Docker Auto-Probe, `/events` Stream & WSL Support**: Subscribes to Docker Engine `/events` (`start`/`stop`/`die`) for immediate container discovery when connected over Unix socket/HTTP (falling back to polling on CLI backends). Probes published ports on running containers even without `cell.mcp.enable=true` labels (skipping standard DB/infra ports like Postgres, MySQL, Redis, SSH). Supports `-docker-host wsl://Ubuntu` from Windows to scan native WSL2 `dockerd`, plus `cell.mcp.transport=stdio` via `docker exec -i`.
 - **Self-Registration API**: `POST /api/v1/register` (remote `http`/`sse` only; `stdio` is blocked over HTTP to prevent RCE, with optional `ttl_seconds` heartbeat) and `DELETE /api/v1/register/{name}` for services on arbitrary ports or behind auth tokens. Requires `auth_token` (see [Security Defaults](#security-defaults)).
 - **File, Plugin Dir, and `mcp.json` Watchers**: Hot-reloads `cell.yaml`, watches drop-in manifests/binaries in plugin folders, and imports standard `{"mcpServers": {...}}` configs from Claude Desktop, Cursor, or VS Code.
@@ -57,7 +57,7 @@ See [docs/architecture.md](docs/architecture.md) for the system diagram, the dat
 - `/status` includes latency histograms, p50/p95/p99 estimates (from fixed buckets) and per-server totals. `GET /api/v1/metrics/history[?window=<seconds>]` returns up to one hour of 10-second samples, kept in memory and reset on restart. Both use the same Bearer token as the rest of the API.
 
 ### Context Optimization, Access Policy & Fault Isolation
-- **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting.
+- **Adaptive Routing (`direct` / `auto` / `meta` / `semantic`)**: Automatically switches to compressed mode once catalog size crosses `meta_threshold` (default 50). `search_tools` and `execute_tool` stay registered so clients that cache `tools/list` can still query and call newly absorbed servers without reconnecting. `semantic` currently behaves like `meta`: `search_tools` uses the same built-in BM25 and character n-gram ranking in every mode, and the optional vector-embedding hook is not wired to any setting yet (experimental).
 - **Zero-Copy Data Plane**: Built-in `cell__ref_inspect` (pagination/JSONPath/grep), `cell__ref_transform` (filter/sort/project/limit), `cell__ref_pipe` (JSON AST `$prev` chaining), and `cell__ref_list`. Supports recursive nested JSON Schema resolution (`anyOf`/`oneOf`), binary/`ImageContent` handles, and bounded spill-to-disk (`disk_spill_mb`, `max_disk_mb`) with background TTL cleanup. A single result larger than its memory or disk budget is refused with a tool error instead of being passed to the client, one tool call may resolve at most `max_resolve_mb` of handle data (default 64), and `cell__ref_pipe` accepts at most `max_pipe_steps` steps (default 16). Results of tools that declare an `outputSchema` are not spilled, because a handle card carries no `structuredContent` and clients that validate structured output would reject it; set `spill_structured: true` to spill them anyway. A large `structuredContent` counts toward `threshold_bytes` on its own. Images reach clients as `ImageContent` so multimodal clients can see them; set `spill_images: true` to turn large images into handle cards, optionally with their own `image_threshold_bytes` (default: `threshold_bytes`). `cell__ref_pipe` still passes images between steps through the data plane.
 - **Tool Access Policy**: `policy.allow`, `policy.deny` glob rules (e.g. `*__delete_*`), `policy.read_only` (`ReadOnlyHint` enforcement), and `policy.min_trust` with `policy.approved_servers` (hide tools from servers found on the network or self-registered until you approve them) applied consistently across `tools/list`, `search_tools`, `bind_tools`, direct calls, `execute_tool`, and `cell__ref_pipe`. Globs match whole qualified names, so `*` also covers tool names that contain `/`. `min_trust` also hides a server's resources and prompts, and `deny` rules also apply to prompt names (`{server}__{prompt}`).
 - **Organelle Supervisors**: Each downstream server runs in its own goroutine with periodic `Ping` checks, a Circuit Breaker, and exponential-backoff restarts.
@@ -122,7 +122,7 @@ Or install with `go install` (releases after v1.4.0; earlier tags used a differe
 go install github.com/YoonSungHyun-Git/cell-mcp/cmd/cell-mcp@latest
 ```
 
-To pin a version, use its release tag instead of `latest`, for example `@v1.6.1`.
+To pin a version, use its release tag instead of `latest`, for example `@v1.6.4`.
 
 ### Docker
 
@@ -132,7 +132,7 @@ Each release publishes a multi-arch image (linux/amd64, linux/arm64) to GitHub C
 docker run --rm -p 8080:8080 -e CELL_AUTH_TOKEN=change-me ghcr.io/yoonsunghyun-git/cell-mcp:latest
 ```
 
-`latest` points to the newest release. To pin a version, use its release tag, including the leading `v` (`:v1.6.1`, not `:1.6.1`). Tags are listed on the [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) page.
+`latest` points to the newest release. To pin a version, use its release tag, including the leading `v` (`:v1.6.4`, not `:1.6.4`). Tags are listed on the [Releases](https://github.com/YoonSungHyun-Git/cell-mcp/releases) page.
 
 To build it yourself instead:
 
@@ -161,6 +161,8 @@ The container listens on `0.0.0.0:8080`, so it refuses to start without `CELL_AU
 
 ### Config-Driven Mode
 
+`configs/cell.example.yaml` reads its token from `${CELL_AUTH_TOKEN}`. Since v1.6.4 an unset variable stops startup instead of turning authentication off, so export it first or delete the `auth_token` line.
+
 ```bash
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport http -addr 127.0.0.1:8080
 
@@ -168,17 +170,49 @@ The container listens on `0.0.0.0:8080`, so it refuses to start without `CELL_AU
 ./bin/cell-mcp -config configs/cell.example.yaml -watch -transport stdio
 ```
 
-### Client Configuration (`mcp_config.json`)
+### Client Configuration
+
+The gateway serves Streamable HTTP at `http://127.0.0.1:8080/mcp` (legacy SSE at `/sse`). If `upstream.auth_token` is set, every client must send `Authorization: Bearer <token>`.
+
+**Claude Code**
+
+```bash
+# Without a token (loopback only)
+claude mcp add --transport http cell-mcp http://127.0.0.1:8080/mcp
+
+# With a token
+claude mcp add --transport http cell-mcp http://127.0.0.1:8080/mcp --header "Authorization: Bearer $CELL_AUTH_TOKEN"
+```
+
+**Claude Desktop** (`claude_desktop_config.json`): Desktop launches local servers over stdio, so run cell-mcp itself in stdio mode. It then discovers and absorbs servers the same way as the HTTP gateway.
 
 ```json
 {
   "mcpServers": {
     "cell-mcp": {
-      "url": "http://127.0.0.1:8080/mcp"
+      "command": "/path/to/cell-mcp",
+      "args": ["-auto", "-transport", "stdio"]
     }
   }
 }
 ```
+
+To share one running HTTP gateway between Desktop and other clients instead, add it as a remote (custom) connector in Desktop's settings with the `/mcp` URL.
+
+**Cursor and other clients that read `mcpServers` JSON**
+
+```json
+{
+  "mcpServers": {
+    "cell-mcp": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+Leave out `headers` when no token is set. The dashboard at `http://127.0.0.1:8080/` asks for the same token.
 
 ### Quick Local Demo
 
@@ -196,3 +230,12 @@ Start a mock MCP server on one of the default scanned ports (`18081`) in another
 go vet ./...
 go test -count=1 -v ./...
 ```
+
+---
+
+## Contributing, Security & License
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): branch flow, commit style and checks.
+- [SECURITY.md](SECURITY.md): report vulnerabilities privately, not in public issues.
+- [CHANGELOG.md](CHANGELOG.md) and [docs/deploy.md](docs/deploy.md): release history, running cell-mcp as a service, and upgrading.
+- Licensed under the [MIT License](LICENSE).
